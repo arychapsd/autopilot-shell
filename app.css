@@ -3,6 +3,9 @@
   --accent:#1f6feb; --ok:#0f7b5f; --warn:#b45309; --bad:#b42318; --radius:14px;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+/* the hidden attribute must win over any author display rule: .gate sets display:grid, which
+   otherwise keeps the lock overlay painted after a successful unlock */
+[hidden]{display:none!important}
 html,body{margin:0;height:100%}
 body{background:var(--bg);color:#12161c;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
   padding-bottom:calc(64px + env(safe-area-inset-bottom));overscroll-behavior-y:contain}
