@@ -237,6 +237,9 @@
 
   function PKG() {
     if (!window.AutopilotApkg) throw new Error('package module not loaded');
+    if (!window.crypto || !window.crypto.subtle) {
+      throw new Error('this page must be served over HTTPS: the browser exposes no crypto here');
+    }
     return window.AutopilotApkg;
   }
 
@@ -284,6 +287,21 @@
       preserve[p.id] = { status: local.status, events: uuids.slice() };
     });
     return { preserve: preserve, cleared: cleared };
+  }
+
+  /* Decide whether a bootstrap package may enrol this phone. Pure: takes the parsed package pieces
+     and the existing credential, returns a verdict, touches nothing. */
+  function validateEnrollment(header, body, existingCred) {
+    var id = body && body.identity;
+    if (!header || header.kind !== 'bootstrap') return { ok: false, reason: 'not a bootstrap package' };
+    if (!id || !id.device_id || !id.token) return { ok: false, reason: 'package carries no device identity' };
+    if (id.device_id !== body.device_id) return { ok: false, reason: 'identity does not match the package device' };
+    if (String(id.token).length < 20) return { ok: false, reason: 'identity token looks malformed' };
+    if (existingCred && existingCred.device_id && existingCred.device_id !== id.device_id) {
+      return { ok: false, reason: 'this phone is enrolled to a different device; transfer the credential first' };
+    }
+    if (existingCred && existingCred.device_id === id.device_id) return { ok: true, already: true };
+    return { ok: true, already: false };
   }
 
   function stripOptimistic(p) {
@@ -382,6 +400,12 @@
       var seen = await D.getOne('meta', 'apkg:' + out.header.package_id);
       if (seen) { toast('already imported'); return; }
 
+      if (out.body.identity) {
+        var verdict = validateEnrollment(out.header, out.body, S.meta.cred);
+        if (!verdict.ok) throw new Error(verdict.reason);
+        /* verdict.already means it is the same device: apply the snapshot, ignore the identity */
+      }
+
       if (kind === 'bootstrap') {
         var snap = (out.body.items || [])[0];
         if (!snap || !snap.prospects) throw new Error('snapshot payload missing');
@@ -425,7 +449,8 @@
                  payload: e.payload, hlc: e.hlc, base_seq: e.base_seq || 0 };
       });
       var top = items.reduce(function (m, i) { return Math.max(m, i.base_seq || 0); }, 0);
-      var built = await PKG().buildPackage(items, 'events', S.meta.cred.device_id, 0, top, secret);
+      var built = await PKG().buildPackage(items, 'events', S.meta.cred.device_id, 0, top, secret,
+        { auth: { device_id: S.meta.cred.device_id, token: S.session.token } });
       downloadBytes(built.blob, 'autopilot-events-' + stamp() + '.apkg');
       for (var i = 0; i < rows.length; i++) {
         rows[i].state = 'exported';
@@ -462,17 +487,7 @@
     var t = $('#gate-title'), sub = $('#gate-sub'), f = $('#gate-fields'), err = $('#gate-error');
     err.textContent = ''; f.innerHTML = '';
     if (mode === 'setup') {
-      if (STATIC) {
-        t.textContent = 'Enrol this phone';
-        sub.textContent = 'This build is served from static hosting, so there is no pairing server to contact.';
-        f.innerHTML = '<p class="muted small">Enrolment by encrypted package (.apkg) is not part of this ' +
-          'build yet. When it lands you will pick the package the PC exported, type the package secret ' +
-          'and choose a passphrase. Nothing in that flow uses the network.</p>';
-        $('#gate-submit').hidden = true;
-        $('#gate-submit').onclick = null;
-        $('#gate-submit').dataset.mode = 'setup';
-        return;
-      }
+      if (STATIC) { gateEnroll(); return; }
       $('#gate-submit').hidden = false;
       t.textContent = 'Pair this phone';
       sub.textContent = 'Ask the PC for a pairing code, then choose a passcode that encrypts the device token on this phone.';
@@ -484,10 +499,14 @@
         '<input id="g-pass2" type="password" autocomplete="new-password">' +
         '<p class="muted small" style="margin-top:8px">This passphrase encrypts the device token on ' +
         'this phone. A short phrase is far stronger than a 6 digit pin; there is no recovery, ' +
-        'only re-pairing.</p>';
+        'only re-pairing.</p>' +
+        '<p class="muted small" style="margin-top:12px"><button class="btn" id="g-enrol">' +
+        'no server? enrol from package instead</button></p>';
       $('#gate-submit').textContent = 'Pair';
       $('#gate-submit').onclick = doPair;
       $('#gate-submit').dataset.mode = 'setup';
+      var enrolBtn = $('#g-enrol');
+      if (enrolBtn) enrolBtn.onclick = function () { gateEnroll(); };
     } else {
       $('#gate-submit').hidden = false;
       t.textContent = 'Locked';
@@ -496,6 +515,85 @@
       $('#gate-submit').textContent = 'Unlock';
       $('#gate-submit').onclick = doUnlock;
       $('#gate-submit').dataset.mode = 'unlock';
+    }
+  }
+
+  /* ---------- offline enrolment ---------- */
+
+  function gateEnroll() {
+    var t = $('#gate-title'), sub = $('#gate-sub'), f = $('#gate-fields'), err = $('#gate-error');
+    err.textContent = ''; f.innerHTML = '';
+    t.textContent = 'Enrol from package';
+    sub.textContent = 'Pick the .apkg the PC exported for this phone, then choose a passphrase. ' +
+      'Nothing here touches the network.';
+    f.innerHTML =
+      '<label>Enrolment package (.apkg)</label>' +
+      '<input id="g-file" type="file" accept=".apkg,application/octet-stream">' +
+      '<label>Package secret</label><input id="g-sec" type="password" autocomplete="off">' +
+      '<div class="muted small" id="g-fp"></div>' +
+      '<label>Passphrase (8+ characters)</label>' +
+      '<input id="g-pass" type="password" autocomplete="new-password">' +
+      '<label>Confirm passphrase</label>' +
+      '<input id="g-pass2" type="password" autocomplete="new-password">' +
+      '<p class="muted small" style="margin-top:8px">The passphrase encrypts the device credential on ' +
+      'this phone. There is no recovery: if it is lost you enrol again with a fresh package.</p>';
+    var submit = $('#gate-submit');
+    submit.hidden = false;
+    submit.textContent = 'Enrol';
+    submit.onclick = doEnroll;
+    submit.dataset.mode = 'setup';
+    var sec = $('#g-sec');
+    if (sec) {
+      sec.oninput = function () {
+        secretFingerprint(sec.value).then(function (x) {
+          var fp = $('#g-fp');
+          if (fp) fp.textContent = x ? 'secret fingerprint ' + x : '';
+        }).catch(function () {});
+      };
+    }
+    if (!STATIC) {
+      var back = document.createElement('p');
+      back.className = 'muted small';
+      back.style.marginTop = '12px';
+      back.innerHTML = '<button class="btn" id="g-pair-instead">pair with a code instead</button>';
+      f.appendChild(back);
+      var pb = $('#g-pair-instead');
+      if (pb) pb.onclick = function () { gate('setup'); };
+    }
+  }
+
+  async function doEnroll() {
+    var err = $('#gate-error');
+    err.textContent = '';
+    try {
+      var fileEl = $('#g-file');
+      var file = fileEl && fileEl.files && fileEl.files[0];
+      if (!file) throw new Error('choose the enrolment package first');
+      var secEl = $('#g-sec');
+      var secret = secEl ? secEl.value.trim() : '';
+      if (secret.length < 16) throw new Error('package secret must be at least 16 characters');
+      var p1 = $('#g-pass').value, p2 = $('#g-pass2').value;
+      if (p1.length < 8) throw new Error('passphrase must be at least 8 characters');
+      if (p1 !== p2) throw new Error('passphrases do not match');
+
+      var out = await PKG().parsePackage(new Uint8Array(await file.arrayBuffer()), secret);
+      var verdict = validateEnrollment(out.header, out.body, S.meta.cred);
+      if (!verdict.ok) throw new Error(verdict.reason);
+      if (verdict.already) throw new Error('this phone is already enrolled; import it as a snapshot instead');
+
+      var snap = (out.body.items || [])[0];
+      if (!snap) throw new Error('package carries no snapshot');
+      await applySnapshot(snap, 'enrolment');
+
+      var blob = await wrapToken(out.body.identity.token, p1);
+      await setMeta('cred', { device_id: out.body.identity.device_id, blob: blob });
+      await setMeta('apkg:' + out.header.package_id, new Date().toISOString());
+      await setMeta('enrolled_at', new Date().toISOString());
+      await setMeta('last_package', new Date().toISOString());
+      await loadLocal();
+      lock('enrolled. unlock with your passphrase.');
+    } catch (e) {
+      err.textContent = e.message;
     }
   }
 
@@ -900,6 +998,7 @@
                                    iterations: PBKDF2_ITER },
                          testables: { decideSnapshotStatuses: decideSnapshotStatuses,
                                       stripOptimistic: stripOptimistic,
+                                      validateEnrollment: validateEnrollment,
                                       secretFingerprint: secretFingerprint,
                                       isStaticHost: isStaticHost,
                                       BASELINE_STATUS: BASELINE_STATUS } };

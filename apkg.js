@@ -163,7 +163,7 @@
     return date.toISOString().replace(/\.\d{3}Z$/, '+00:00');
   }
 
-  async function buildPackage(items, kind, deviceId, seqFrom, seqTo, secret) {
+  async function buildPackage(items, kind, deviceId, seqFrom, seqTo, secret, extra) {
     if (kind !== 'events' && kind !== 'changes' && kind !== 'bootstrap') {
       throw ApkgError('kind must be events, changes or bootstrap');
     }
@@ -175,6 +175,7 @@
     var keys = await derive(secretBytes(secret), salt);
 
     var body = { kind: kind, device_id: deviceId, seq_from: seqFrom, seq_to: seqTo, items: items };
+    if (extra) { for (var k in extra) { if (Object.prototype.hasOwnProperty.call(extra, k)) body[k] = extra[k]; } }
     var ct = await aesEncrypt(keys.enc, iv, utf8(JSON.stringify(body)));
 
     var now = new Date();
