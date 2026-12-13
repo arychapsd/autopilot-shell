@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f141b">
+<title>Autopilot</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="app.css">
+<style id="boot-style">#boot{position:fixed;inset:0;display:grid;place-items:center;background:#0f141b;color:#9fb0c3;font:14px system-ui}</style>
+</head>
+<body>
+<div id="boot">loading…</div>
+
+<header class="top">
+  <div class="brand"><span class="dot" id="dot"></span><h1>Autopilot</h1></div>
+  <div class="right">
+    <span class="chip" id="pending-chip">0 pending</span>
+    <button class="btn primary" id="sync-btn">Sync now</button>
+  </div>
+</header>
+<div class="subline" id="subline">not synced yet</div>
+
+<main id="main">
+
+  <section id="view-today" class="view">
+    <h2 class="sec">Due now</h2>
+    <div id="today-due" class="list"></div>
+    <h2 class="sec">Latest activity</h2>
+    <div id="today-feed" class="feed"></div>
+  </section>
+
+  <section id="view-campaigns" class="view" hidden>
+    <button class="camp" data-camp="apparel">
+      <span class="camp-name">Apparel / tees</span>
+      <span class="camp-count" id="count-apparel">0</span>
+    </button>
+    <button class="camp" data-camp="ulwe">
+      <span class="camp-name">Ulwe calling</span>
+      <span class="camp-count" id="count-ulwe">0</span>
+    </button>
+  </section>
+
+  <section id="view-list" class="view" hidden>
+    <div class="toolbar">
+      <button class="btn" id="back-to-campaigns">← campaigns</button>
+      <input id="q" type="search" placeholder="search">
+      <select id="f-status"></select>
+    </div>
+    <div id="rows" class="list"></div>
+  </section>
+
+  <section id="view-prospect" class="view" hidden>
+    <button class="btn" id="back-to-list">← back</button>
+    <div id="prospect-detail"></div>
+  </section>
+
+  <section id="view-activity" class="view" hidden>
+    <div class="toolbar"><input id="q-activity" type="search" placeholder="search activity"></div>
+    <div id="activity-list" class="feed"></div>
+  </section>
+
+  <section id="view-sync" class="view" hidden>
+    <div id="sync-panel"></div>
+  </section>
+
+</main>
+
+<nav class="tabs">
+  <button class="tab active" data-view="today">Today</button>
+  <button class="tab" data-view="campaigns">Campaigns</button>
+  <button class="tab" data-view="activity">Activity</button>
+  <button class="tab" data-view="sync">Sync</button>
+</nav>
+
+<div id="gate" class="gate" hidden>
+  <div class="gate-card">
+    <h2 id="gate-title">Unlock</h2>
+    <p class="muted" id="gate-sub"></p>
+    <div id="gate-fields"></div>
+    <button class="btn primary wide" id="gate-submit">Continue</button>
+    <p class="muted small" id="gate-error"></p>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="db.js"></script>
+<script src="apkg.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
