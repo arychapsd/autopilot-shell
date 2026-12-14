@@ -243,6 +243,42 @@
     return window.AutopilotApkg;
   }
 
+  /* First 6 hex of SHA-256(secret). Enough to compare with the PC without revealing anything. */
+  async function secretFingerprint(secret) {
+    if (!secret || String(secret).trim().length === 0) return '';
+    var buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(secret).trim()));
+    var b = new Uint8Array(buf).slice(0, 3);
+    return Array.prototype.map.call(b, function (x) {
+      return ('0' + x.toString(16)).slice(-2);
+    }).join('');
+  }
+
+  /* Fingerprint of the PC package secret (SHA-256 of apkg.key, first 6 hex). A typo here would
+     produce packages the PC rejects with "integrity check failed", so v8 validates this before
+     saving or using a secret. It is a typo guard, not the security boundary: the package HMAC on
+     the PC remains the authority. */
+  var EXPECTED_SECRET_FP = 'fe4c73';
+
+  function normaliseFp(fp) { return String(fp == null ? '' : fp).trim().toLowerCase(); }
+
+  function secretMatchesExpected(fp, expected) {
+    return normaliseFp(fp) === normaliseFp(expected || EXPECTED_SECRET_FP);
+  }
+
+  async function checkSecretFingerprint(secret, expected) {
+    var exp = normaliseFp(expected || EXPECTED_SECRET_FP);
+    var fp = await secretFingerprint(secret);
+    if (!fp || fp !== exp) {
+      var err = new Error('secret fingerprint mismatch: expected ' + exp + ', got ' + (fp || 'none') +
+        '. Nothing was saved. Check the package secret on the PC.');
+      err.code = 'SECRET_FINGERPRINT_MISMATCH';
+      err.fingerprint = fp || null;
+      err.expected = exp;
+      throw err;
+    }
+    return fp;
+  }
+
   function currentSecret() {
     if (S.pkgSecret && String(S.pkgSecret).trim().length >= 16) return String(S.pkgSecret).trim();
     var el = $('#pkg-secret');
@@ -251,41 +287,42 @@
     return null;
   }
 
-  function pkgSecret() {
+  /* Any path that encrypts or decrypts a package goes through this: no secret is used unless its
+     fingerprint matches the expected PC secret. */
+  async function requireVerifiedSecret() {
     var v = currentSecret();
     if (!v) throw new Error('package secret is not set on this phone yet');
+    var fp = await checkSecretFingerprint(v);
     S.pkgSecret = v;                       /* memory only; cleared by lock() */
+    S.pkgSecretFp = fp;
+    S.pkgSecretProblem = null;
     return v;
   }
 
-  /* Save the package secret wrapped with the user's passphrase. The passphrase is proven by
-     unwrapping the existing credential blob first; nothing plaintext is written anywhere. */
+  /* Save the package secret wrapped with the user's passphrase, only after its fingerprint
+     matches the expected one. The passphrase is proven by unwrapping the existing credential
+     blob first; nothing plaintext is written anywhere. */
   async function saveSecretOnPhone(secret, pass) {
     var s = (secret || '').trim();
     if (s.length < 16) throw new Error('package secret must be at least 16 characters');
     if (!S.meta.cred) throw new Error('this phone is not enrolled yet');
+    var fp = await checkSecretFingerprint(s);
     try { await unwrapToken(S.meta.cred.blob, pass); }
     catch (e) { throw new Error('passphrase is wrong'); }
     var blob = await wrapToken(s, pass);
     await setMeta('pkgsec', blob);
     S.pkgSecret = s;
+    S.pkgSecretFp = fp;
+    S.pkgSecretProblem = null;
     return true;
   }
 
   async function forgetSavedSecret() {
     S.pkgSecret = null;
+    S.pkgSecretFp = null;
+    S.pkgSecretProblem = null;
     delete S.meta.pkgsec;
     await D.del('meta', 'pkgsec');
-  }
-
-  /* First 6 hex of SHA-256(secret). Enough to compare with the PC without revealing anything. */
-  async function secretFingerprint(secret) {
-    if (!secret || secret.trim().length === 0) return '';
-    var buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret.trim()));
-    var b = new Uint8Array(buf).slice(0, 3);
-    return Array.prototype.map.call(b, function (x) {
-      return ('0' + x.toString(16)).slice(-2);
-    }).join('');
   }
 
   /* Snapshot import replaces the prospect mirror, which would quietly undo an optimistic status
@@ -416,8 +453,7 @@
 
   async function importPackageFile(file) {
     try {
-      var secret = currentSecret();
-      if (!secret) throw new Error('set the package secret once in Sync first');
+      var secret = await requireVerifiedSecret();
       var bytes = new Uint8Array(await file.arrayBuffer());
       var out = await PKG().parsePackage(bytes, secret);
       var kind = out.header.kind;
@@ -485,7 +521,7 @@
   async function exportOutbox() {
     try {
       if (!S.session) throw new Error('unlock first');
-      var secret = pkgSecret();
+      var secret = await requireVerifiedSecret();
       var rows = S.outbox.filter(function (e) { return e.state !== 'done'; });
       if (!rows.length) { toast('nothing to export'); return; }
       var items = rows.map(function (e) {
@@ -619,12 +655,9 @@
     if (!S.session) { toast('unlock first', true); return; }
     if (!S.meta.cred) { toast('this phone is not enrolled', true); return; }
     if (S.syncing) return;
-    var secret = currentSecret();
-    if (!secret) {
-      toast('save the package secret once in Sync', true);
-      show('sync');
-      return;
-    }
+    var secret;
+    try { secret = await requireVerifiedSecret(); }
+    catch (e) { toast(e.message, true); show('sync'); return; }
     S.syncing = true; renderAll();
     var job = null;
     try {
@@ -866,9 +899,24 @@
       }
       S.session = { device_id: cred.device_id, token: token };
       S.pkgSecret = null;
+      S.pkgSecretFp = null;
+      S.pkgSecretProblem = null;
       if (S.meta.pkgsec) {
-        try { S.pkgSecret = await unwrapToken(S.meta.pkgsec, pass); }
-        catch (e) { S.pkgSecret = null; }            /* old blob or different pass: manual entry */
+        try {
+          var saved = await unwrapToken(S.meta.pkgsec, pass);
+          var sfp = await secretFingerprint(saved);
+          S.pkgSecretFp = sfp;
+          if (secretMatchesExpected(sfp)) {
+            S.pkgSecret = saved;
+          } else {
+            S.pkgSecretProblem = 'saved package secret has fingerprint ' + (sfp || 'unknown') +
+              ', expected ' + EXPECTED_SECRET_FP +
+              '. Enter the correct secret in Package secret below.';
+          }
+        } catch (e) {
+          /* old blob or different pass: manual entry */
+          S.pkgSecretProblem = 'saved package secret could not be decrypted; enter it again.';
+        }
       }
       $('#gate').hidden = true;
       renderAll();
@@ -879,6 +927,7 @@
   function lock(reason) {
     S.session = null;
     S.pkgSecret = null;
+    S.pkgSecretFp = null;
     var s = $('#pkg-secret'); if (s) s.value = '';   /* secret never survives a lock */
     renderAll();
     gate('unlock');
@@ -1068,7 +1117,11 @@
   function renderSyncPanel() {
     var pending = S.outbox.filter(function (e) { return e.state !== 'done'; });
     var job = S.meta.sync_job || null;
-    var savedSecret = !!S.meta.pkgsec;
+    var savedSecret = !!(S.meta.pkgsec && S.pkgSecret && S.pkgSecretFp &&
+                         secretMatchesExpected(S.pkgSecretFp));
+    var secretProblem = S.pkgSecretProblem || (S.meta.pkgsec && !savedSecret
+      ? 'saved package secret does not match the expected fingerprint ' + EXPECTED_SECRET_FP +
+        '. Enter the correct secret below.' : '');
     var counts = S.meta.counts || {};
     var persist = S.meta.persisted === true ? 'granted' : (S.meta.persisted === false ? 'not granted' : 'unknown');
     var ob = pending.slice(0, 20).map(function (e) {
@@ -1110,12 +1163,16 @@
     var secretCard = '<div class="card"><h3>Package secret</h3>' + (savedSecret
       ? '<p class="muted small">Saved on this phone, encrypted with your passphrase. Decrypted ' +
         'only while unlocked and cleared on lock.</p>' +
-        '<div class="muted small" id="pkg-fp"></div>' +
+        '<div class="muted small" id="pkg-fp">saved secret fingerprint ' +
+        esc(S.pkgSecretFp || '—') + ' · expected ' + esc(EXPECTED_SECRET_FP) + ' · match</div>' +
         '<div class="actions"><button class="btn" id="p-forget-secret">forget saved secret</button></div>'
-      : '<p class="muted small">Enter the package secret once. It is wrapped with your passphrase ' +
-        'here and never stored in plaintext.</p>' +
+      : (secretProblem ? '<p class="muted small" id="pkg-problem" style="color:#e5a3a3">' +
+        esc(secretProblem) + '</p>' : '') +
+        '<p class="muted small">Enter the package secret once. The fingerprint shown below must ' +
+        'read ' + esc(EXPECTED_SECRET_FP) + ' before it can be saved. It is wrapped with your ' +
+        'passphrase only after the fingerprint matches, and never stored in plaintext.</p>' +
         '<input id="pkg-secret" type="password" autocomplete="off" placeholder="shared package secret">' +
-        '<div class="muted small" id="pkg-fp"></div>' +
+        '<div class="muted small" id="pkg-fp">expected fingerprint ' + esc(EXPECTED_SECRET_FP) + '</div>' +
         '<label class="muted small">passphrase (confirms it is you)</label>' +
         '<input id="pkg-pass" type="password" autocomplete="off">' +
         '<div class="actions"><button class="btn primary" id="p-save-secret">' +
@@ -1157,18 +1214,24 @@
       '<p class="muted small">Conflicts are resolved on the PC. The phone never overwrites master data.</p></div>';
 
     var fpEl = $('#pkg-fp');
-    if (savedSecret) {
-      if (fpEl && S.pkgSecret) {
-        secretFingerprint(S.pkgSecret).then(function (f) {
-          if (fpEl) fpEl.textContent = f ? 'saved secret fingerprint ' + f : '';
-        }).catch(function () {});
-      }
-    } else {
+    if (!savedSecret) {
       var secEl = $('#pkg-secret');
+      var saveBtn = $('#p-save-secret');
       if (secEl) {
         var showFp = function () {
           secretFingerprint(secEl.value).then(function (f) {
-            if (fpEl) fpEl.textContent = f ? 'secret fingerprint ' + f : '';
+            var ok = !!(f && secretMatchesExpected(f));
+            if (fpEl) {
+              if (!f) {
+                fpEl.textContent = 'expected fingerprint ' + EXPECTED_SECRET_FP;
+                fpEl.style.color = '';
+              } else {
+                fpEl.textContent = 'entered ' + f + ' · expected ' + EXPECTED_SECRET_FP +
+                  (ok ? ' · match' : ' · MISMATCH — will not save');
+                fpEl.style.color = ok ? '' : '#e5a3a3';
+              }
+            }
+            if (saveBtn) saveBtn.disabled = !ok;
           }).catch(function () {});
         };
         secEl.oninput = showFp;
@@ -1319,12 +1382,17 @@
   })();
 
   window.__autopilot = { state: S, syncNow: syncNow, oneTapSync: oneTapSync, lock: lock,
+                         saveSecretOnPhone: saveSecretOnPhone,
                          crypto: { wrapToken: wrapToken, unwrapToken: unwrapToken,
                                    iterations: PBKDF2_ITER },
                          testables: { decideSnapshotStatuses: decideSnapshotStatuses,
                                       stripOptimistic: stripOptimistic,
                                       validateEnrollment: validateEnrollment,
                                       secretFingerprint: secretFingerprint,
+                                      checkSecretFingerprint: checkSecretFingerprint,
+                                      secretMatchesExpected: secretMatchesExpected,
+                                      EXPECTED_SECRET_FP: EXPECTED_SECRET_FP,
+                                      requireVerifiedSecret: requireVerifiedSecret,
                                       isStaticHost: isStaticHost,
                                       planReceipt: planReceipt,
                                       BASELINE_STATUS: BASELINE_STATUS } };
