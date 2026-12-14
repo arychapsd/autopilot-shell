@@ -480,12 +480,31 @@
         await applySnapshot(snap, 'package');
         await setMeta('apkg:' + out.header.package_id, new Date().toISOString());
         var summary = await finishJobFromSnapshot(out.header, out.body);
+        /* Acknowledgement is created ONLY after the snapshot validated and applied. A duplicate
+           import exits above at the seen check and never creates a second acknowledgement. */
+        var ackResult = null;
+        try {
+          ackResult = await createAndShareAck(out.header, out.body, bytes, secret);
+          var ja = S.meta.sync_job || jb;
+          if (ja) {
+            ja.ack = { ack_id: ackResult.ack_id, snapshot_package_id: ackResult.snapshot_package_id,
+                       snapshot_seq: ackResult.snapshot_seq, filename: ackResult.filename,
+                       how: ackResult.how, status: ackResult.status, at: ackResult.at };
+            await saveJob(ja);
+          }
+        } catch (ackErr) {
+          ackResult = { status: 'failed', error: ackErr.message, at: new Date().toISOString(),
+                        snapshot_package_id: out.header.package_id };
+          await setMeta('last_ack', ackResult);
+        }
         await loadLocal();
         renderAll();
         toast('snapshot applied' + (summary
           ? ': ' + summary.applied + ' applied, ' + summary.duplicate + ' already on PC' +
             (summary.conflict ? ', ' + summary.conflict + ' conflict(s)' : '')
-          : ''));
+          : '') + (ackResult && ackResult.status === 'shared' ? ' · ack shared' :
+                   ackResult && ackResult.status === 'saved' ? ' · ack saved to Downloads' :
+                   ackResult && ackResult.status === 'failed' ? ' · ack failed' : ''));
       } else if (kind === 'changes') {
         toast('changes: ' + (await applyChanges(out.header, out.body)).status);
         await loadLocal();
@@ -514,6 +533,99 @@
     a.href = url; a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+  }
+
+  /* ---------- snapshot acknowledgement (phone -> PC) ----------
+     After a PC snapshot is validated and applied, build an authenticated encrypted .apkg
+     acknowledgement carrying the snapshot package id, its raw-file SHA-256, sequence, device id,
+     a unique ack id and timestamp. Same APKG v1 container, same device credential, same KDE
+     Connect share/download path as events. Never created on download/selection alone. */
+  async function sha256Hex(bytes) {
+    var buf = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.prototype.map.call(new Uint8Array(buf), function (b) {
+      return ('0' + b.toString(16)).slice(-2);
+    }).join('');
+  }
+
+  function snapshotSeqOf(header, body) {
+    var snap = (body && body.items && body.items[0]) || {};
+    if (snap.seq !== undefined && snap.seq !== null && !isNaN(Number(snap.seq))) {
+      return Number(snap.seq);
+    }
+    if (header && header.seq_to !== undefined && !isNaN(Number(header.seq_to))) {
+      return Number(header.seq_to);
+    }
+    return 0;
+  }
+
+  function buildAckItem(header, opts, deviceId, ackId, at) {
+    opts = opts || {};
+    var seq = opts.snapshot_seq !== undefined ? Number(opts.snapshot_seq)
+      : (header && header.seq_to !== undefined ? Number(header.seq_to) : 0);
+    return {
+      ack_id: ackId || uuid(),
+      snapshot_package_id: opts.snapshot_package_id || (header && header.package_id) || '',
+      snapshot_sha256: String(opts.snapshot_sha256 || '').toLowerCase(),
+      snapshot_seq: isNaN(seq) ? 0 : seq,
+      device_id: deviceId || (header && header.device_id) || '',
+      acknowledged_at: at || new Date().toISOString()
+    };
+  }
+
+  async function sharePackageBytes(bytes, filename, title) {
+    try {
+      var file = new File([bytes], filename, { type: 'application/octet-stream' });
+      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: title || 'Autopilot' });
+        return 'share';
+      }
+    } catch (e) {
+      /* cancelled or unsupported share still falls back to a saved file so the ack is not lost */
+    }
+    downloadBytes(bytes, filename);
+    return 'download';
+  }
+
+  async function createAndShareAck(header, body, bytes, secret) {
+    if (!secret) throw new Error('package secret is not set on this phone yet');
+    if (!S.session || !S.session.token) throw new Error('unlock first');
+    var deviceId = (S.meta.cred || {}).device_id || header.device_id;
+    var sha = await sha256Hex(bytes);
+    var seq = snapshotSeqOf(header, body);
+    var item = buildAckItem(header, { snapshot_package_id: header.package_id,
+                                      snapshot_sha256: sha, snapshot_seq: seq }, deviceId);
+    var built = await PKG().buildPackage([item], 'ack', deviceId, 0, seq, secret,
+      { auth: { device_id: deviceId, token: S.session.token } });
+    var filename = 'autopilot-ack-' + stamp() + '.apkg';
+    var rec = { at: new Date().toISOString(), acknowledged_at: item.acknowledged_at,
+                ack_id: item.ack_id, snapshot_package_id: item.snapshot_package_id,
+                snapshot_sha256: item.snapshot_sha256, snapshot_seq: item.snapshot_seq,
+                device_id: deviceId, filename: filename, ack_package_id: built.header.package_id,
+                bytes: built.blob.length, blob_b64: b64(built.blob),
+                how: 'pending', status: 'created' };
+    await setMeta('last_ack', rec);
+    var how = await sharePackageBytes(built.blob, filename, 'Autopilot acknowledgement');
+    rec.how = how;
+    rec.status = how === 'share' ? 'shared' : 'saved';
+    await setMeta('last_ack', rec);
+    await setMeta('last_ack_verified', { at: rec.at, ack_id: rec.ack_id,
+                                          snapshot_package_id: rec.snapshot_package_id });
+    return rec;
+  }
+
+  async function resendLastAck() {
+    var la = S.meta.last_ack;
+    if (!la || !la.blob_b64) throw new Error('no saved acknowledgement to share');
+    var bytes = unb64(la.blob_b64);
+    var how = await sharePackageBytes(bytes, la.filename || ('autopilot-ack-' + stamp() + '.apkg'),
+                                      'Autopilot acknowledgement');
+    la.how = how;
+    la.status = how === 'share' ? 'shared' : 'saved';
+    await setMeta('last_ack', la);
+    await loadLocal();
+    renderAll();
+    toast(how === 'share' ? 'acknowledgement shared' : 'acknowledgement saved to Downloads');
+    return la;
   }
 
   /* Export pending events as a package. They are marked "exported", never "done": only a
@@ -1158,6 +1270,25 @@
       '</div>' +
       '<input id="pkg-file" type="file" accept=".apkg,application/octet-stream" hidden>' +
       (S.meta.last_receipt ? receiptHtml(S.meta.last_receipt) : '') +
+      (S.meta.last_ack ? (function () {
+        var la = S.meta.last_ack;
+        return '<div class="receipt" id="sync-ack">' +
+          '<h3>Acknowledgement</h3>' +
+          '<div class="kv"><span class="k">status</span><span>' + esc(la.status || 'unknown') +
+            (la.error ? ' · ' + esc(la.error) : '') + '</span></div>' +
+          '<div class="kv"><span class="k">snapshot</span><span>' +
+            esc(String(la.snapshot_package_id || '').slice(0, 8) || '—') +
+            ' · seq ' + esc(String(la.snapshot_seq != null ? la.snapshot_seq : '—')) + '</span></div>' +
+          '<div class="kv"><span class="k">ack id</span><span>' +
+            esc(String(la.ack_id || '').slice(0, 8) || '—') + '</span></div>' +
+          '<div class="kv"><span class="k">when</span><span>' + fmt(la.at) + '</span></div>' +
+          '<div class="kv"><span class="k">delivery</span><span>' + esc(la.how || '—') +
+            (la.filename ? ' · ' + esc(la.filename) : '') + '</span></div>' +
+          ((la.blob_b64 && la.status !== 'shared')
+            ? '<div class="actions"><button class="btn" id="p-ack-share">share acknowledgement</button></div>'
+            : '') +
+          '</div>';
+      })() : '') +
       '</div>';
 
     var secretCard = '<div class="card"><h3>Package secret</h3>' + (savedSecret
@@ -1269,6 +1400,10 @@
     if (t.id === 'sync-btn') { if (STATIC) oneTapSync(); else syncNow(); return; }
     if (t.id === 'p-sync') { syncNow(); return; }
     if (t.id === 'p-onetap') { oneTapSync(); return; }
+    if (t.id === 'p-ack-share') {
+      resendLastAck().catch(function (e) { toast('ack share failed: ' + e.message, true); });
+      return;
+    }
     if (t.id === 'p-retry') {
       Promise.all(S.outbox.filter(function (e) { return e.state !== 'done'; }).map(function (e) {
         e.attempts = 0; e.state = 'queued'; e.last_error = null; return D.put('outbox', e);
@@ -1395,5 +1530,8 @@
                                       requireVerifiedSecret: requireVerifiedSecret,
                                       isStaticHost: isStaticHost,
                                       planReceipt: planReceipt,
+                                      buildAckItem: buildAckItem,
+                                      snapshotSeqOf: snapshotSeqOf,
+                                      sha256Hex: sha256Hex,
                                       BASELINE_STATUS: BASELINE_STATUS } };
 })();

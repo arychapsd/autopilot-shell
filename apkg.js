@@ -164,8 +164,8 @@
   }
 
   async function buildPackage(items, kind, deviceId, seqFrom, seqTo, secret, extra) {
-    if (kind !== 'events' && kind !== 'changes' && kind !== 'bootstrap') {
-      throw ApkgError('kind must be events, changes or bootstrap');
+    if (kind !== 'events' && kind !== 'changes' && kind !== 'bootstrap' && kind !== 'ack') {
+      throw ApkgError('kind must be events, changes, bootstrap or ack');
     }
     if (!Array.isArray(items)) throw ApkgError('items must be an array');
     if (items.length > MAX_ITEMS) throw ApkgError('too many items for one package');
