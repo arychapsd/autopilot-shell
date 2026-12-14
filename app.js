@@ -243,12 +243,39 @@
     return window.AutopilotApkg;
   }
 
-  function pkgSecret() {
+  function currentSecret() {
+    if (S.pkgSecret && String(S.pkgSecret).trim().length >= 16) return String(S.pkgSecret).trim();
     var el = $('#pkg-secret');
     var v = el ? el.value.trim() : '';
-    if (v.length < 16) throw new Error('package secret must be at least 16 characters');
+    if (v.length >= 16) return v;
+    return null;
+  }
+
+  function pkgSecret() {
+    var v = currentSecret();
+    if (!v) throw new Error('package secret is not set on this phone yet');
     S.pkgSecret = v;                       /* memory only; cleared by lock() */
     return v;
+  }
+
+  /* Save the package secret wrapped with the user's passphrase. The passphrase is proven by
+     unwrapping the existing credential blob first; nothing plaintext is written anywhere. */
+  async function saveSecretOnPhone(secret, pass) {
+    var s = (secret || '').trim();
+    if (s.length < 16) throw new Error('package secret must be at least 16 characters');
+    if (!S.meta.cred) throw new Error('this phone is not enrolled yet');
+    try { await unwrapToken(S.meta.cred.blob, pass); }
+    catch (e) { throw new Error('passphrase is wrong'); }
+    var blob = await wrapToken(s, pass);
+    await setMeta('pkgsec', blob);
+    S.pkgSecret = s;
+    return true;
+  }
+
+  async function forgetSavedSecret() {
+    S.pkgSecret = null;
+    delete S.meta.pkgsec;
+    await D.del('meta', 'pkgsec');
   }
 
   /* First 6 hex of SHA-256(secret). Enough to compare with the PC without revealing anything. */
@@ -313,7 +340,7 @@
 
   async function clearOptimistic(pid) {
     if (!pid) return;
-    var p = (S.prospects || []).filter(function (x) { return x.id === pid; })[0];
+    var p = await D.getOne('prospects', pid);
     if (!stripOptimistic(p)) return;
     await D.put('prospects', p);
   }
@@ -389,7 +416,8 @@
 
   async function importPackageFile(file) {
     try {
-      var secret = pkgSecret();
+      var secret = currentSecret();
+      if (!secret) throw new Error('set the package secret once in Sync first');
       var bytes = new Uint8Array(await file.arrayBuffer());
       var out = await PKG().parsePackage(bytes, secret);
       var kind = out.header.kind;
@@ -409,17 +437,33 @@
       if (kind === 'bootstrap') {
         var snap = (out.body.items || [])[0];
         if (!snap || !snap.prospects) throw new Error('snapshot payload missing');
+        var jb = S.meta.sync_job;
+        if (jb && jb.state !== 'completed' && jb.state !== 'conflict') {
+          jb.state = 'applying'; await saveJob(jb); renderAll();
+        }
         await applySnapshot(snap, 'package');
         await setMeta('apkg:' + out.header.package_id, new Date().toISOString());
-        toast('snapshot: ' + snap.prospects.length + ' prospects, ' + snap.drafts.length + ' drafts');
+        var summary = await finishJobFromSnapshot(out.header, out.body);
+        await loadLocal();
+        renderAll();
+        toast('snapshot applied' + (summary
+          ? ': ' + summary.applied + ' applied, ' + summary.duplicate + ' already on PC' +
+            (summary.conflict ? ', ' + summary.conflict + ' conflict(s)' : '')
+          : ''));
       } else if (kind === 'changes') {
         toast('changes: ' + (await applyChanges(out.header, out.body)).status);
+        await loadLocal();
+        renderAll();
       } else {
         throw new Error('unsupported package kind ' + kind);
       }
-      await loadLocal();
-      renderAll();
     } catch (e) {
+      var jf = S.meta.sync_job;
+      if (jf && jf.state === 'applying') {
+        jf.state = 'failed'; jf.error = e.message; jf.retry_available = true;
+        try { await saveJob(jf); } catch (e2) { /* keep the toast */ }
+        renderAll();
+      }
       toast('import failed: ' + e.message, true);
     }
   }
@@ -465,6 +509,195 @@
     }
   }
 
+  /* ---------- one-tap sync (phone side) ----------
+     Tap Sync: build an authenticated encrypted events package carrying the job id, hand it to the
+     share sheet (KDE Connect) or save it to Downloads, then receive the PC snapshot (a
+     bootstrap package with a sealed receipt) and reconcile the outbox from that receipt. */
+
+  async function saveJob(job) {
+    S.meta.sync_job = job;
+    await D.put('meta', { key: 'sync_job', value: job });
+  }
+
+  /* Pure: what the sealed receipt says should happen to the local outbox. Unit tested. */
+  function planReceipt(receipt, outboxRows) {
+    var byUuid = {};
+    ((receipt && receipt.results) || []).forEach(function (r) {
+      if (r && r.event_uuid) byUuid[r.event_uuid] = r;
+    });
+    var plan = { remove: [], conflict: [], error: [],
+                 summary: { applied: 0, duplicate: 0, conflict: 0, rejected: 0 } };
+    (outboxRows || []).forEach(function (e) {
+      var r = byUuid[e.event_uuid];
+      if (!r) return;
+      if (r.status === 'applied' || r.status === 'duplicate') {
+        plan.remove.push(e.event_uuid); plan.summary[r.status]++;
+      } else if (r.status === 'conflict') {
+        plan.conflict.push({ event_uuid: e.event_uuid, prospect_id: e.prospect_id,
+                             conflict_id: r.conflict_id || null });
+        plan.summary.conflict++;
+      } else if (r.status === 'rejected') {
+        plan.error.push({ event_uuid: e.event_uuid, prospect_id: e.prospect_id,
+                          error: r.error || 'rejected' });
+        plan.summary.rejected++;
+      }
+    });
+    return plan;
+  }
+
+  /* Apply a PC receipt to the outbox. Only applied/duplicate events are retired; rejected events
+     stay for retry, conflicts stay flagged. Never runs on transfer alone. */
+  async function applyReceipt(receipt) {
+    var rows = S.outbox.slice();
+    var plan = planReceipt(receipt, rows);
+    var byUuid = {}; rows.forEach(function (e) { byUuid[e.event_uuid] = e; });
+    var touched = {};
+    for (var i = 0; i < plan.remove.length; i++) {
+      touched[byUuid[plan.remove[i]].prospect_id] = 1;
+      await D.del('outbox', plan.remove[i]);
+    }
+    for (var j = 0; j < plan.conflict.length; j++) {
+      var c = plan.conflict[j];
+      touched[c.prospect_id] = 1;
+      var evc = byUuid[c.event_uuid];
+      evc.state = 'conflict'; evc.last_error = 'conflict ' + (c.conflict_id || '');
+      await D.put('outbox', evc);
+    }
+    for (var k = 0; k < plan.error.length; k++) {
+      var er = plan.error[k];
+      touched[er.prospect_id] = 1;
+      var eve = byUuid[er.event_uuid];
+      eve.state = 'error'; eve.attempts = (eve.attempts || 0) + 1; eve.last_error = er.error;
+      await D.put('outbox', eve);
+    }
+    for (var pid in touched) await clearOptimistic(pid);
+    return plan.summary;
+  }
+
+  async function finishJobFromSnapshot(header, body) {
+    var receipt = body && body.receipt;
+    var job = S.meta.sync_job || null;
+    var summary = null;
+    if (receipt) {
+      summary = await applyReceipt(receipt);
+      if (job) {
+        job.state = summary.conflict ? 'conflict' : 'completed';
+        job.completed_at = new Date().toISOString();
+        job.retry_available = false;
+        job.error = null;
+        job.receipt_summary = summary;
+        job.pc_job_id = receipt.job_id || null;
+        job.matched = !!(receipt.phone_job_id && job.job_id &&
+                         receipt.phone_job_id === job.job_id);
+        await saveJob(job);
+      }
+      await setMeta('last_receipt', {
+        at: new Date().toISOString(), summary: summary,
+        events_received: receipt.events_received,
+        counts: receipt.counts || {},
+        phone_job_id: receipt.phone_job_id || null,
+        pc_job_id: receipt.job_id || null,
+        matched: !!(job && job.matched)
+      });
+    } else if (job && (job.state === 'waiting_transfer' || job.state === 'waiting_snapshot' ||
+                       job.state === 'sent' || job.state === 'applying')) {
+      job.state = 'completed';
+      job.completed_at = new Date().toISOString();
+      job.retry_available = false;
+      job.warning = 'snapshot carried no receipt; pending events were kept';
+      await saveJob(job);
+      await setMeta('last_receipt', {
+        at: new Date().toISOString(),
+        summary: { applied: 0, duplicate: 0, conflict: 0, rejected: 0 },
+        warning: 'snapshot carried no receipt; pending events were kept'
+      });
+    }
+    return summary;
+  }
+
+  async function oneTapSync() {
+    if (!S.session) { toast('unlock first', true); return; }
+    if (!S.meta.cred) { toast('this phone is not enrolled', true); return; }
+    if (S.syncing) return;
+    var secret = currentSecret();
+    if (!secret) {
+      toast('save the package secret once in Sync', true);
+      show('sync');
+      return;
+    }
+    S.syncing = true; renderAll();
+    var job = null;
+    try {
+      job = { job_id: uuid(), state: 'preparing', started_at: new Date().toISOString(),
+              events: 0, retry_available: false, error: null };
+      await saveJob(job);
+      var rows = S.outbox.filter(function (e) { return e.state !== 'done'; });
+      var items = rows.map(function (e) {
+        return { event_uuid: e.event_uuid, type: e.type, prospect_id: e.prospect_id,
+                 payload: e.payload, hlc: e.hlc, base_seq: e.base_seq || 0 };
+      });
+      var top = items.reduce(function (m, i) { return Math.max(m, i.base_seq || 0); }, 0);
+      var built = await PKG().buildPackage(items, 'events', S.meta.cred.device_id, 0, top, secret,
+        { auth: { device_id: S.meta.cred.device_id, token: S.session.token }, job_id: job.job_id });
+      var filename = 'autopilot-events-' + stamp() + '.apkg';
+      job.events = items.length;
+      job.filename = filename;
+      job.state = 'waiting_transfer';
+      await saveJob(job);
+      for (var i = 0; i < rows.length; i++) {
+        rows[i].state = 'exported';
+        rows[i].exported_at = new Date().toISOString();
+        rows[i].job_id = job.job_id;
+        await D.put('outbox', rows[i]);
+      }
+      await setMeta('last_export', new Date().toISOString());
+
+      var how = 'download', shared = false;
+      try {
+        var file = new File([built.blob], filename, { type: 'application/octet-stream' });
+        if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: 'Autopilot sync' });
+          shared = true; how = 'share';
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError') {
+          job.state = 'failed'; job.error = 'share cancelled'; job.retry_available = true;
+          await saveJob(job); await loadLocal(); renderAll();
+          toast('cancelled - tap Sync to retry', true);
+          return;
+        }
+        shared = false; how = 'download';
+      }
+      if (!shared) downloadBytes(built.blob, filename);
+      job.how = how;
+      job.state = shared ? 'waiting_snapshot' : 'waiting_transfer';
+      job.sent_at = new Date().toISOString();
+      await saveJob(job);
+      await loadLocal();
+      renderAll();
+      toast(shared ? 'sent - tap Receive snapshot when the PC replies'
+                   : 'saved to Downloads - share it with KDE Connect, then Receive snapshot');
+    } catch (e) {
+      if (job) {
+        job.state = 'failed'; job.error = e.message; job.retry_available = true;
+        try { await saveJob(job); } catch (e2) { /* keep the toast */ }
+      }
+      toast('sync failed: ' + e.message, true);
+    } finally {
+      S.syncing = false;
+      renderAll();
+    }
+  }
+
+  function jobSummaryLine(job) {
+    if (!job) return 'no sync yet';
+    var parts = [String(job.state || '').replace(/_/g, ' ')];
+    if (job.events != null) parts.push(job.events + ' event(s)');
+    if (job.sent_at) parts.push('sent ' + fmt(job.sent_at));
+    if (job.completed_at) parts.push('done ' + fmt(job.completed_at));
+    return parts.join(' · ');
+  }
+
   /* ---------- actions ---------- */
   async function record(type, payload) {
     if (!S.current) return;
@@ -478,7 +711,7 @@
     await D.put('prospects', S.current);
     toast('saved offline');
     renderAll();
-    if (S.session) syncNow(true);
+    if (S.session && !STATIC) syncNow(true);      /* on a static host, one-tap Sync sends the package */
   }
 
   /* ---------- gate ---------- */
@@ -587,6 +820,8 @@
 
       var blob = await wrapToken(out.body.identity.token, p1);
       await setMeta('cred', { device_id: out.body.identity.device_id, blob: blob });
+      var secBlob = await wrapToken(secret, p1);
+      await setMeta('pkgsec', secBlob);
       await setMeta('apkg:' + out.header.package_id, new Date().toISOString());
       await setMeta('enrolled_at', new Date().toISOString());
       await setMeta('last_package', new Date().toISOString());
@@ -630,9 +865,14 @@
         } catch (e) { /* keep the old blob; unlocking already succeeded */ }
       }
       S.session = { device_id: cred.device_id, token: token };
+      S.pkgSecret = null;
+      if (S.meta.pkgsec) {
+        try { S.pkgSecret = await unwrapToken(S.meta.pkgsec, pass); }
+        catch (e) { S.pkgSecret = null; }            /* old blob or different pass: manual entry */
+      }
       $('#gate').hidden = true;
       renderAll();
-      if (!S.meta.cursor) await syncNow(true);
+      if (!STATIC && !S.meta.cursor) await syncNow(true);
     } catch (e) { $('#gate-error').textContent = 'wrong passphrase'; }
   }
 
@@ -658,11 +898,14 @@
     var pending = S.outbox.filter(function (e) { return e.state !== 'done'; }).length;
     $('#pending-chip').textContent = pending + ' pending';
     var sb = $('#sync-btn');
-    if (sb && STATIC) sb.hidden = true;          /* no server to sync with on static hosting */
+    if (sb) { sb.hidden = false; sb.textContent = STATIC ? 'Sync' : 'Sync now'; }
     var dot = $('#dot');
     dot.className = 'dot ' + (S.session ? (pending ? 'off' : 'ok') : 'bad');
-    var last = S.meta.last_sync ? fmt(S.meta.last_sync) : 'never';
+    var job = S.meta.sync_job;
+    var last = S.meta.last_sync ? fmt(S.meta.last_sync)
+      : (S.meta.last_receipt && S.meta.last_receipt.at ? fmt(S.meta.last_receipt.at) : 'never');
     $('#subline').textContent = (S.session ? 'unlocked' : 'locked') + ' · last sync ' + last +
+      (STATIC && job ? ' · ' + String(job.state || '').replace(/_/g, ' ') : '') +
       (S.conflicts.length ? ' · ' + S.conflicts.length + ' conflict(s)' : '');
   }
 
@@ -806,9 +1049,26 @@
     }).join('') || '<p class="muted small">nothing yet</p>';
   }
 
+  function receiptHtml(r) {
+    var s = r.summary || {};
+    return '<div class="receipt" id="sync-receipt">' +
+      '<h3>Receipt</h3>' +
+      (r.warning ? '<p class="muted small">' + esc(r.warning) + '</p>' : '') +
+      '<div class="kv"><span class="k">events</span><span>' +
+      esc(String(r.events_received != null ? r.events_received : '—')) + '</span></div>' +
+      '<div class="kv"><span class="k">applied</span><span>' + esc(s.applied || 0) + '</span></div>' +
+      '<div class="kv"><span class="k">already on PC</span><span>' + esc(s.duplicate || 0) + '</span></div>' +
+      '<div class="kv"><span class="k">conflicts</span><span>' + esc(s.conflict || 0) +
+      (s.conflict ? ' · resolve on PC' : '') + '</span></div>' +
+      '<div class="kv"><span class="k">rejected</span><span>' + esc(s.rejected || 0) + '</span></div>' +
+      '<div class="kv"><span class="k">when</span><span>' + fmt(r.at) + '</span></div>' +
+      '</div>';
+  }
+
   function renderSyncPanel() {
     var pending = S.outbox.filter(function (e) { return e.state !== 'done'; });
-    var keepSecret = ($('#pkg-secret') || {}).value || '';
+    var job = S.meta.sync_job || null;
+    var savedSecret = !!S.meta.pkgsec;
     var counts = S.meta.counts || {};
     var persist = S.meta.persisted === true ? 'granted' : (S.meta.persisted === false ? 'not granted' : 'unknown');
     var ob = pending.slice(0, 20).map(function (e) {
@@ -824,7 +1084,45 @@
         '<span class="pill warn">resolve on PC</span></div>';
     }).join('') || '<p class="muted small">no conflicts</p>';
 
-    $('#sync-panel').innerHTML =
+    var jobCard =
+      '<div class="card"><h3>Sync</h3>' +
+      '<p class="muted small">' + (STATIC
+        ? 'Tap Sync: this phone packages your pending events, hands them to KDE Connect, and the ' +
+          'PC imports them and sends a fresh encrypted snapshot back. When it lands in Downloads, ' +
+          'tap Receive snapshot and pick the autopilot-snapshot .apkg file.'
+        : 'Package sync works here too: build an encrypted events package and hand it to KDE ' +
+          'Connect, then receive the snapshot the PC sends back.') + '</p>' +
+      '<div class="kv"><span class="k">status</span><span id="job-state">' + esc(jobSummaryLine(job)) +
+      (job && job.retry_available ? ' · retry available' : '') + '</span></div>' +
+      (job && job.error ? '<div class="kv"><span class="k">last error</span><span>' +
+        esc(job.error) + '</span></div>' : '') +
+      (job && job.matched === false ? '<p class="muted small">The last receipt was for a ' +
+        'different sync job.</p>' : '') +
+      '<div class="actions">' +
+      '<button class="btn primary" id="p-onetap"' + (S.syncing ? ' disabled' : '') + '>' +
+      (job && job.retry_available ? 'Retry sync' : 'Sync') + '</button>' +
+      '<button class="btn" id="p-receive">Receive snapshot</button>' +
+      '</div>' +
+      '<input id="pkg-file" type="file" accept=".apkg,application/octet-stream" hidden>' +
+      (S.meta.last_receipt ? receiptHtml(S.meta.last_receipt) : '') +
+      '</div>';
+
+    var secretCard = '<div class="card"><h3>Package secret</h3>' + (savedSecret
+      ? '<p class="muted small">Saved on this phone, encrypted with your passphrase. Decrypted ' +
+        'only while unlocked and cleared on lock.</p>' +
+        '<div class="muted small" id="pkg-fp"></div>' +
+        '<div class="actions"><button class="btn" id="p-forget-secret">forget saved secret</button></div>'
+      : '<p class="muted small">Enter the package secret once. It is wrapped with your passphrase ' +
+        'here and never stored in plaintext.</p>' +
+        '<input id="pkg-secret" type="password" autocomplete="off" placeholder="shared package secret">' +
+        '<div class="muted small" id="pkg-fp"></div>' +
+        '<label class="muted small">passphrase (confirms it is you)</label>' +
+        '<input id="pkg-pass" type="password" autocomplete="off">' +
+        '<div class="actions"><button class="btn primary" id="p-save-secret">' +
+        'save secret on this phone</button></div>') +
+      '</div>';
+
+    var deviceCard =
       '<div class="card"><h3>Device</h3>' +
       '<div class="kv"><span class="k">device id</span><span>' + esc((S.meta.cred || {}).device_id || '—') + '</span></div>' +
       '<div class="kv"><span class="k">cursor</span><span>' + esc(S.meta.cursor || 0) + '</span></div>' +
@@ -838,36 +1136,44 @@
       (STATIC ? '' : '<button class="btn primary" id="p-sync">sync now</button>' +
                     '<button class="btn" id="p-retry">retry all</button>') +
       '<button class="btn" id="p-lock">lock</button>' +
-      '<button class="btn" id="p-persist">request storage</button></div></div>' +
-      '<div class="card"><h3>Packages · KDE Connect</h3>' +
-      '<label class="muted small">package secret (16+ chars, memory only, never stored)</label>' +
-      '<input id="pkg-secret" type="password" autocomplete="off" placeholder="shared package secret">' +
-      '<div class="muted small" id="pkg-fp"></div>' +
-      '<div class="actions"><button class="btn primary" id="p-import">import package</button>' +
+      '<button class="btn" id="p-persist">request storage</button></div></div>';
+
+    var manualCard =
+      '<div class="card"><h3>Manual package fallback</h3>' +
+      '<p class="muted small">If sharing is unavailable: export events to Downloads and send the ' +
+      'file with KDE Connect from Files. Importing a snapshot stays the same.</p>' +
+      '<div class="actions"><button class="btn" id="p-import">import package</button>' +
       '<button class="btn" id="p-export">export events</button></div>' +
-      '<input id="pkg-file" type="file" accept=".apkg,application/octet-stream" hidden>' +
       '<div class="kv"><span class="k">last package</span><span>' + fmt(S.meta.last_package) + '</span></div>' +
       '<div class="kv"><span class="k">last export</span><span>' + fmt(S.meta.last_export) + '</span></div>' +
       '<div class="kv"><span class="k">snapshot</span><span>' + esc(S.meta.snapshot_source || '—') + '</span></div>' +
       (S.meta.needs_snapshot ? '<p class="muted small">PC has changes this phone cannot merge. ' +
         'Import a fresh snapshot package.</p>' : '') +
-      '<p class="muted small">Snapshot and changes packages come from the PC. Exported events open ' +
-      'on the PC with sync_package.py import. Exporting never marks events as done.</p></div>' +
+      '</div>';
+
+    $('#sync-panel').innerHTML = jobCard + secretCard + deviceCard + manualCard +
       '<div class="card"><h3>Outbox · ' + pending.length + '</h3>' + ob + '</div>' +
       '<div class="card"><h3>Conflicts · ' + S.conflicts.length + '</h3>' + conf +
       '<p class="muted small">Conflicts are resolved on the PC. The phone never overwrites master data.</p></div>';
 
-    var secretEl = $('#pkg-secret');
-    if (secretEl) {
-      if (keepSecret) secretEl.value = keepSecret;
-      var fpEl = $('#pkg-fp');
-      var showFp = function () {
-        secretFingerprint(secretEl.value).then(function (f) {
-          if (fpEl) fpEl.textContent = f ? 'secret fingerprint ' + f : '';
-        });
-      };
-      secretEl.oninput = showFp;
-      showFp();
+    var fpEl = $('#pkg-fp');
+    if (savedSecret) {
+      if (fpEl && S.pkgSecret) {
+        secretFingerprint(S.pkgSecret).then(function (f) {
+          if (fpEl) fpEl.textContent = f ? 'saved secret fingerprint ' + f : '';
+        }).catch(function () {});
+      }
+    } else {
+      var secEl = $('#pkg-secret');
+      if (secEl) {
+        var showFp = function () {
+          secretFingerprint(secEl.value).then(function (f) {
+            if (fpEl) fpEl.textContent = f ? 'secret fingerprint ' + f : '';
+          }).catch(function () {});
+        };
+        secEl.oninput = showFp;
+        showFp();
+      }
     }
     var fileEl = $('#pkg-file');
     if (fileEl) fileEl.onchange = function () {
@@ -897,7 +1203,9 @@
     if (t.dataset && t.dataset.camp) { S.campaign = t.dataset.camp; S.q = ''; show('list'); return; }
     if (t.id === 'back-to-campaigns') { show('campaigns'); return; }
     if (t.id === 'back-to-list') { show('list'); return; }
-    if (t.id === 'sync-btn' || t.id === 'p-sync') { syncNow(); return; }
+    if (t.id === 'sync-btn') { if (STATIC) oneTapSync(); else syncNow(); return; }
+    if (t.id === 'p-sync') { syncNow(); return; }
+    if (t.id === 'p-onetap') { oneTapSync(); return; }
     if (t.id === 'p-retry') {
       Promise.all(S.outbox.filter(function (e) { return e.state !== 'done'; }).map(function (e) {
         e.attempts = 0; e.state = 'queued'; e.last_error = null; return D.put('outbox', e);
@@ -905,9 +1213,26 @@
       return;
     }
     if (t.id === 'p-lock') { lock(); return; }
-    if (t.id === 'p-import') {
+    if (t.id === 'p-receive' || t.id === 'p-import') {
       var fi = $('#pkg-file');
       if (fi) fi.click(); else toast('open the sync tab first', true);
+      return;
+    }
+    if (t.id === 'p-save-secret') {
+      var sEl = $('#pkg-secret'), pEl = $('#pkg-pass');
+      var sec = sEl ? sEl.value.trim() : '', pass = pEl ? pEl.value : '';
+      saveSecretOnPhone(sec, pass).then(function () {
+        if (sEl) sEl.value = '';
+        if (pEl) pEl.value = '';
+        toast('secret saved on this phone');
+        return loadLocal();
+      }).then(function () { renderAll(); })
+        .catch(function (e) { toast('could not save secret: ' + e.message, true); });
+      return;
+    }
+    if (t.id === 'p-forget-secret') {
+      forgetSavedSecret().then(function () { toast('saved secret removed'); return loadLocal(); })
+        .then(function () { renderAll(); });
       return;
     }
     if (t.id === 'p-export') { exportOutbox(); return; }
@@ -993,7 +1318,7 @@
     }
   })();
 
-  window.__autopilot = { state: S, syncNow: syncNow, lock: lock,
+  window.__autopilot = { state: S, syncNow: syncNow, oneTapSync: oneTapSync, lock: lock,
                          crypto: { wrapToken: wrapToken, unwrapToken: unwrapToken,
                                    iterations: PBKDF2_ITER },
                          testables: { decideSnapshotStatuses: decideSnapshotStatuses,
@@ -1001,5 +1326,6 @@
                                       validateEnrollment: validateEnrollment,
                                       secretFingerprint: secretFingerprint,
                                       isStaticHost: isStaticHost,
+                                      planReceipt: planReceipt,
                                       BASELINE_STATUS: BASELINE_STATUS } };
 })();
