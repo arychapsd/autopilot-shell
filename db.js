@@ -108,7 +108,8 @@
     followup: ['date', 'notes'],
     opt_out: ['notes'],
     interest: ['status', 'notes'],
-    concept_request: ['requested_at', 'status', 'device_id']
+    concept_request: ['requested_at', 'status', 'device_id'],
+    concept_status: ['request_id', 'status', 'occurred_at', 'notes']
   };
 
   function makeEvent(type, prospectId, payload, baseSeq) {

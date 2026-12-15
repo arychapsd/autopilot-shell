@@ -102,6 +102,9 @@
     var decision = decideSnapshotStatuses(
       b.prospects || [], S.prospects || [],
       S.outbox.filter(function (e) { return e.state !== 'done'; }));
+    var conceptDecision = decideConceptStatuses(
+      b.concept_requests || [], S.conceptRequests || [],
+      S.outbox.filter(function (e) { return e.state !== 'done'; }));
     await D.clear('prospects'); await D.clear('channels'); await D.clear('drafts');
     await D.clear('touches'); await D.clear('activity'); await D.clear('conflicts');
     await D.putAll('prospects', (b.prospects || []).map(function (p) {
@@ -118,9 +121,19 @@
       return Object.assign({}, a, { uuid: a.uuid || ('pc-' + a.prospect_id + '-' + a.occurred_at) }); }));
     await D.putAll('conflicts', b.conflicts || []);
     if (Array.isArray(b.concept_requests)) {
+      var mergedConcepts = b.concept_requests.map(function (r) {
+        var keep = conceptDecision.preserve[r.request_id];
+        if (!keep) return Object.assign({}, r, { _optimistic: false });
+        return Object.assign({}, r, {
+          status: keep.status,
+          contacted_at: r.contacted_at || keep.contacted_at,
+          completed_at: r.completed_at || keep.completed_at,
+          _optimistic: keep._optimistic
+        });
+      });
       await D.clear('concept_requests');
-      await D.putAll('concept_requests', b.concept_requests);
-      S.conceptRequests = b.concept_requests.slice();
+      await D.putAll('concept_requests', mergedConcepts);
+      S.conceptRequests = mergedConcepts.slice();
     }
     await setMeta('cursor', b.seq);
     await setMeta('bootstrapped_at', new Date().toISOString());
@@ -129,11 +142,51 @@
     await setMeta('needs_snapshot', false);
   }
 
+  var CONCEPT_STATUS_RANK = { pending: 0, generating: 0, failed: 0, ready: 1,
+                              contacted: 2, completed: 3 };
+
+  function conceptStatusRank(status) {
+    return CONCEPT_STATUS_RANK[status] !== undefined ? CONCEPT_STATUS_RANK[status] : 0;
+  }
+
+  /* Pure: preserve a locally marked contacted/completed request when an older snapshot still
+     carries a pre-action status. Once the PC snapshot reaches the same or a later status the PC
+     value wins. Pending concept_status events also mark the preserved value as optimistic. */
+  function decideConceptStatuses(snapshotList, localList, pendingEvents) {
+    var localById = {}, pendingIds = {};
+    (localList || []).forEach(function (r) {
+      if (r && r.request_id) localById[r.request_id] = r;
+    });
+    (pendingEvents || []).forEach(function (e) {
+      if (e && e.type === 'concept_status' && e.payload && e.payload.request_id) {
+        pendingIds[e.payload.request_id] = 1;
+      }
+    });
+    var preserve = {};
+    (snapshotList || []).forEach(function (inc) {
+      if (!inc || !inc.request_id) return;
+      var loc = localById[inc.request_id];
+      if (!loc) return;
+      if ((loc.status === 'contacted' || loc.status === 'completed') &&
+          conceptStatusRank(loc.status) > conceptStatusRank(inc.status)) {
+        preserve[inc.request_id] = {
+          status: loc.status, contacted_at: loc.contacted_at || null,
+          completed_at: loc.completed_at || null,
+          _optimistic: !!pendingIds[inc.request_id]
+        };
+      }
+    });
+    return { preserve: preserve };
+  }
+
   /* Safe repair for a snapshot already marked imported (for example one consumed by an older
      cached shell before concept support existed): upsert concept requests that are missing or
      newer, without touching outbox, credentials, meta import history or creating a second ack. */
   function conceptSnapshotIsNewer(incoming, local) {
     if (!local) return true;
+    if ((local.status === 'contacted' || local.status === 'completed') &&
+        conceptStatusRank(local.status) > conceptStatusRank(incoming.status)) return false;
+    if (conceptStatusRank(incoming.status) > conceptStatusRank(local.status)) return true;
     if ((!local.concepts || !local.concepts.length) && incoming.concepts && incoming.concepts.length) return true;
     if ((!local.summaries || !local.summaries.length) && incoming.summaries && incoming.summaries.length) return true;
     if (incoming.generated_at && local.generated_at &&
@@ -1320,7 +1373,166 @@
     renderSyncPanel();
   }
 
+  function prospectNameFor(prospectId) {
+    var p = (S.prospects || []).filter(function (x) { return x.id === prospectId; })[0];
+    return p ? p.name : (prospectId || 'Unknown');
+  }
+
+  function openProspectConcept(prospectId) {
+    if (!prospectId) return;
+    var p = (S.prospects || []).filter(function (x) { return x.id === prospectId; })[0] ||
+      { id: prospectId, name: prospectNameFor(prospectId), campaign: 'apparel', status: 'new' };
+    S.current = p;
+    show('prospect');
+  }
+
+  function istTodayStr() {
+    return new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+  }
+
+  /* Pure: ready concept requests sorted overdue -> due today -> future; pending/generating/failed
+     kept in a separate list so they remain visible. Never hides past original request dates. */
+  function todayConceptGroups() {
+    var today = istTodayStr();
+    function groupOf(r) {
+      if (!r.contact_date) return 2;
+      if (r.contact_date < today) return 0;
+      if (r.contact_date === today) return 1;
+      return 2;
+    }
+    var ready = (S.conceptRequests || []).filter(function (r) {
+      return r && r.status === 'ready' && ((r.concepts && r.concepts.length) || (r.summaries && r.summaries.length));
+    });
+    ready.sort(function (a, b) {
+      var ga = groupOf(a), gb = groupOf(b);
+      if (ga !== gb) return ga - gb;
+      var da = String(a.contact_date || '9999-12-31'), db = String(b.contact_date || '9999-12-31');
+      if (da !== db) return da.localeCompare(db);
+      var pa = (a.priority === 'HIGH' ? 0 : 1), pb = (b.priority === 'HIGH' ? 0 : 1);
+      if (pa !== pb) return pa - pb;
+      return String(b.requested_at || '').localeCompare(String(a.requested_at || ''));
+    });
+    var others = (S.conceptRequests || []).filter(function (r) {
+      return r && (r.status === 'pending' || r.status === 'generating' || r.status === 'failed');
+    }).slice();
+    var seenProspect = {};
+    (S.conceptRequests || []).forEach(function (r) {
+      if (r && r.prospect_id && (r.status === 'pending' || r.status === 'generating' ||
+                                 r.status === 'failed' || r.status === 'ready')) {
+        seenProspect[r.prospect_id] = 1;
+      }
+    });
+    (S.outbox || []).forEach(function (e) {
+      if (!e || e.type !== 'concept_request' || e.state === 'done') return;
+      if (seenProspect[e.prospect_id]) return;
+      seenProspect[e.prospect_id] = 1;
+      others.push({ request_id: e.event_uuid, prospect_id: e.prospect_id, status: 'pending',
+                    priority: 'HIGH', local_only: true,
+                    requested_at: (e.payload && e.payload.requested_at) || e.created_at });
+    });
+    others.sort(function (a, b) {
+      return (conceptStatusRank(a.status) - conceptStatusRank(b.status)) ||
+        String(b.requested_at || '').localeCompare(String(a.requested_at || ''));
+    });
+    return {
+      today: today, ready: ready, others: others,
+      overdue: ready.filter(function (r) { return groupOf(r) === 0; }),
+      dueToday: ready.filter(function (r) { return groupOf(r) === 1; }),
+      future: ready.filter(function (r) { return groupOf(r) === 2; })
+    };
+  }
+
+  function todayConceptCard(r) {
+    var name = prospectNameFor(r.prospect_id);
+    var today = istTodayStr();
+    var due = r.contact_date || '';
+    var dueLabel = !due ? 'no due date' :
+      due + (due < today ? ' · OVERDUE' : due === today ? ' · DUE TODAY' : '');
+    var count = (r.concepts && r.concepts.length) || (r.summaries && r.summaries.length) || 0;
+    var sums = r.summaries || [];
+    return '<div class="card today-concept-card" data-request="' + esc(r.request_id) + '">' +
+      '<div class="tc-head"><strong>' + esc(name) + '</strong>' +
+      '<span class="badge prio">PRIORITY ' + esc(r.priority || 'HIGH') + '</span>' +
+      '<span class="badge st-' + esc(r.status) + '">' + esc(CONCEPT_STATUS_LABELS[r.status] || r.status) + '</span></div>' +
+      '<div class="meta2 muted">' + count + ' concept' + (count === 1 ? '' : 's') + ' ready · due ' +
+      esc(dueLabel) + ' (IST) · status ' + esc(CONCEPT_STATUS_LABELS[r.status] || r.status) + '</div>' +
+      '<div class="actions">' +
+      '<button class="btn primary" data-act="today-view-concepts" data-id="' + esc(r.prospect_id) + '">View Concepts</button>' +
+      (sums[0] ? '<button class="btn" data-act="today-copy-summary" data-id="' + esc(r.request_id) + '" data-idx="0">Copy Concept 1 Summary</button>' : '') +
+      (sums[1] ? '<button class="btn" data-act="today-copy-summary" data-id="' + esc(r.request_id) + '" data-idx="1">Copy Concept 2 Summary</button>' : '') +
+      (r.followup_draft ? '<button class="btn" data-act="today-copy-followup" data-id="' + esc(r.request_id) + '">Copy Follow-up Message</button>' : '') +
+      '<button class="btn" data-act="today-open-prospect" data-id="' + esc(r.prospect_id) + '">Open Prospect</button>' +
+      '<button class="btn ok" data-act="today-mark-contacted" data-id="' + esc(r.request_id) + '">Mark as Contacted</button>' +
+      '<button class="btn" data-act="today-mark-completed" data-id="' + esc(r.request_id) + '">Mark as Completed</button>' +
+      '</div></div>';
+  }
+
+  function todayOtherCard(r) {
+    var name = prospectNameFor(r.prospect_id);
+    return '<div class="card today-concept-card other st-' + esc(r.status) + '">' +
+      '<div class="tc-head"><strong>' + esc(name) + '</strong>' +
+      '<span class="badge prio">PRIORITY ' + esc(r.priority || 'HIGH') + '</span>' +
+      '<span class="badge">' + esc(CONCEPT_STATUS_LABELS[r.status] || r.status) + '</span></div>' +
+      '<div class="meta2 muted">' + (r.local_only ? 'waiting for PC sync' : 'requested ' + fmt(r.requested_at)) +
+      ' · status ' + esc(CONCEPT_STATUS_LABELS[r.status] || r.status) +
+      (r.error ? ' · ' + esc(r.error) : '') + '</div>' +
+      '<div class="actions"><button class="btn" data-act="today-open-prospect" data-id="' +
+      esc(r.prospect_id) + '">Open Prospect</button></div></div>';
+  }
+
+  function renderTodayConcepts() {
+    var box = document.getElementById('today-concepts-ready');
+    var other = document.getElementById('today-concepts-other');
+    if (!box || !other) return;
+    var g = todayConceptGroups();
+    box.innerHTML = g.ready.length ? g.ready.map(todayConceptCard).join('') :
+      '<p class="muted small">no concepts waiting to send</p>';
+    other.innerHTML = g.others.length ? g.others.map(todayOtherCard).join('') :
+      '<p class="muted small">no pending or failed concept requests</p>';
+  }
+
+  async function markConceptStatus(requestId, status) {
+    if (!requestId || (status !== 'contacted' && status !== 'completed')) return null;
+    if (!S.conceptStatusBusy) S.conceptStatusBusy = {};
+    if (S.conceptStatusBusy[requestId]) return null;
+    var rec = (S.conceptRequests || []).filter(function (r) { return r && r.request_id === requestId; })[0];
+    if (!rec) { toast('concept request not found', true); return null; }
+    if (rec.status === 'completed' || (rec.status === 'contacted' && status === 'contacted')) {
+      toast('already ' + rec.status); return null;
+    }
+    if (status === 'contacted' && rec.status !== 'ready') {
+      toast('concepts are not ready yet', true); return null;
+    }
+    if (status === 'completed' && rec.status !== 'ready' && rec.status !== 'contacted') {
+      toast('only ready or contacted requests can be completed', true); return null;
+    }
+    S.conceptStatusBusy[requestId] = true;
+    try {
+      var now = new Date().toISOString();
+      var updated = Object.assign({}, rec, { status: status, updated_at: now, _optimistic: true });
+      if (status === 'contacted') updated.contacted_at = updated.contacted_at || now;
+      if (status === 'completed') updated.completed_at = updated.completed_at || now;
+      var ev = D.makeEvent('concept_status', rec.prospect_id,
+        { request_id: requestId, status: status, occurred_at: now }, Number(S.meta.cursor || 0));
+      ev.attempts = 0; ev.last_error = null;
+      await D.put('concept_requests', updated);
+      await D.put('outbox', ev);
+      S.conceptRequests = (S.conceptRequests || []).map(function (r) {
+        return r && r.request_id === requestId ? updated : r;
+      });
+      S.outbox.push(ev);
+      toast((status === 'contacted' ? 'marked contacted' : 'marked completed') +
+            ' · will sync to PC');
+      renderAll();
+      if (S.session && !STATIC) syncNow(true);
+      return { record: updated, event: ev };
+    } finally {
+      delete S.conceptStatusBusy[requestId];
+    }
+  }
+
   function renderToday() {
+    renderTodayConcepts();
     var due = S.prospects.filter(function (p) { return p.next_action && isOverdue(p.next_action); })
       .sort(function (a, b) { return String(a.next_action).localeCompare(String(b.next_action)); })
       .slice(0, 8);
@@ -1709,7 +1921,7 @@
       copyTextOut(cdf && cdf.followup ? cdf.followup : '', 'follow-up copied');
       return;
     }
-    if (t.dataset && t.dataset.act) { doAction(t.dataset.act); return; }
+    if (t.dataset && t.dataset.act) { doAction(t.dataset.act, t); return; }
   });
 
   document.addEventListener('input', function (e) {
@@ -1720,7 +1932,29 @@
     if (e.target.id === 'f-status') { renderList(); }
   });
 
-  function doAction(act) {
+  function doAction(act, el) {
+    if (act === 'today-view-concepts' || act === 'today-open-prospect') {
+      return openProspectConcept(el && el.dataset ? el.dataset.id : null);
+    }
+    if (act === 'today-copy-summary') {
+      var rid = el && el.dataset ? el.dataset.id : null;
+      var idx = Number(el && el.dataset ? el.dataset.idx : 0);
+      var rec = (S.conceptRequests || []).filter(function (r) { return r && r.request_id === rid; })[0];
+      copyTextOut(rec && rec.summaries ? rec.summaries[idx] : '', 'summary copied');
+      return;
+    }
+    if (act === 'today-copy-followup') {
+      var frid = el && el.dataset ? el.dataset.id : null;
+      var frec = (S.conceptRequests || []).filter(function (r) { return r && r.request_id === frid; })[0];
+      copyTextOut(frec && frec.followup_draft ? frec.followup_draft : '', 'follow-up copied');
+      return;
+    }
+    if (act === 'today-mark-contacted') {
+      return markConceptStatus(el && el.dataset ? el.dataset.id : null, 'contacted');
+    }
+    if (act === 'today-mark-completed') {
+      return markConceptStatus(el && el.dataset ? el.dataset.id : null, 'completed');
+    }
     if (!S.current) return;
     var p = S.current;
     if (act === 'concept-request') return requestConcepts();
@@ -1789,6 +2023,9 @@
   window.__autopilot = { state: S, syncNow: syncNow, oneTapSync: oneTapSync, lock: lock,
                          saveSecretOnPhone: saveSecretOnPhone, requestConcepts: requestConcepts,
                          applySnapshot: applySnapshot, renderProspect: renderProspect,
+                         renderToday: renderToday, renderTodayConcepts: renderTodayConcepts,
+                         markConceptStatus: markConceptStatus, openProspectConcept: openProspectConcept,
+                         loadLocal: loadLocal,
                          repairDuplicateSnapshot: repairDuplicateSnapshot,
                          crypto: { wrapToken: wrapToken, unwrapToken: unwrapToken,
                                    iterations: PBKDF2_ITER },
@@ -1811,5 +2048,8 @@
                                       CONCEPT_STATUS_LABELS: CONCEPT_STATUS_LABELS,
                                       mergeConceptSnapshot: mergeConceptSnapshot,
                                       conceptSnapshotIsNewer: conceptSnapshotIsNewer,
+                                      decideConceptStatuses: decideConceptStatuses,
+                                      conceptStatusRank: conceptStatusRank,
+                                      todayConceptGroups: todayConceptGroups,
                                       CONCEPT_TOAST: CONCEPT_TOAST } };
 })();

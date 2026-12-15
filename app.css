@@ -93,3 +93,12 @@ input[type=search],select{flex:1 1 140px;min-height:42px;border:1px solid var(--
 .concept-briefs{margin-top:8px}
 .concept-briefs summary{cursor:pointer;color:var(--muted);font-size:13px}
 .concept-briefs .brief{border-left:3px solid var(--line);padding:4px 0 4px 10px;margin:8px 0}
+.urgent-sec{color:#8f1f16;letter-spacing:.5px}
+.today-concepts{display:flex;flex-direction:column;gap:10px;margin-bottom:12px}
+.today-concept-card{border:1px solid var(--line);border-left:4px solid #b8461f;border-radius:12px;padding:10px 12px;background:#fff}
+.today-concept-card.other{border-left-color:var(--muted)}
+.today-concept-card .tc-head{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:4px}
+.today-concept-card .tc-head strong{font-size:15px}
+.today-concept-card .badge.prio{background:#fdecea;border:1px solid #f3c5c1;color:#8f1f16;font-weight:700}
+.today-concept-card .actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.today-concept-card .actions .btn{padding:7px 9px;font-size:12.5px}
