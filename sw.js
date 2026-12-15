@@ -3,7 +3,7 @@
    authentication state or personal data and must always come from the network. */
 'use strict';
 
-const VERSION = 'v9';
+const VERSION = 'v10';
 const SHELL_CACHE = 'autopilot-shell-' + VERSION;
 const SHELL = ['./', 'app.css', 'app.js', 'db.js', 'apkg.js', 'manifest.webmanifest',
                'icons/192.png', 'icons/512.png'];

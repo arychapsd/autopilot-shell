@@ -105,7 +105,8 @@
     note: ['notes'],
     followup: ['date', 'notes'],
     opt_out: ['notes'],
-    interest: ['status', 'notes']
+    interest: ['status', 'notes'],
+    concept_request: ['requested_at', 'status', 'device_id']
   };
 
   function makeEvent(type, prospectId, payload, baseSeq) {

@@ -1,11 +1,12 @@
 /* Autopilot mobile client: offline mirror + append-only outbox.
-   Read-only for prospects, drafts and approvals. The only writes are the seven event types. */
+   Read-only for prospects, drafts and approvals. The only writes are the eight event types. */
 (function () {
   'use strict';
   var D = window.AutosDB;
   var S = { prospects: [], channels: {}, drafts: [], touches: [], activity: [], outbox: [],
-            conflicts: [], meta: {}, session: null, view: 'today', campaign: null,
-            current: null, q: '', syncing: false };
+            conflicts: [], meta: {}, current: null, view: 'today', campaign: null, q: '',
+            syncing: false, session: null, pkgSecret: null, pkgSecretFp: null,
+            pkgSecretProblem: null, conceptBusy: false };
 
   var $ = function (s) { return document.querySelector(s); };
   function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
@@ -701,7 +702,16 @@
     var byUuid = {}; rows.forEach(function (e) { byUuid[e.event_uuid] = e; });
     var touched = {};
     for (var i = 0; i < plan.remove.length; i++) {
-      touched[byUuid[plan.remove[i]].prospect_id] = 1;
+      var rem = byUuid[plan.remove[i]];
+      touched[rem.prospect_id] = 1;
+      if (rem.type === 'concept_request') {
+        var cm = S.meta['concept_req:' + rem.prospect_id];
+        if (cm && cm.event_uuid === rem.event_uuid) {
+          cm.status = 'synced';
+          S.meta['concept_req:' + rem.prospect_id] = cm;
+          await D.put('meta', { key: 'concept_req:' + rem.prospect_id, value: cm });
+        }
+      }
       await D.del('outbox', plan.remove[i]);
     }
     for (var j = 0; j < plan.conflict.length; j++) {
@@ -844,6 +854,54 @@
   }
 
   /* ---------- actions ---------- */
+
+  var CONCEPT_TOAST = '2 concepts requested — will generate after PC sync.';
+
+  /* Pure: any not-yet-acknowledged concept request for this prospect blocks an accidental
+     duplicate tap. Older acknowledged requests do not block an intentional new request. */
+  function conceptRequestPending(outbox, prospectId) {
+    return (outbox || []).filter(function (e) {
+      return e && e.type === 'concept_request' && e.prospect_id === prospectId &&
+             e.state !== 'done';
+    });
+  }
+
+  async function requestConcepts() {
+    if (!S.current) return;
+    var p = S.current;
+    if (S.conceptBusy) return;
+    var pending = conceptRequestPending(S.outbox, p.id);
+    if (pending.length) {
+      toast('2 concepts already requested — waiting for PC sync');
+      return;
+    }
+    var last = S.meta['concept_req:' + p.id];
+    if (last && last.at) {
+      var ok = confirm('Request 2 new concepts for ' + p.name + '? Last requested ' + fmt(last.at) + '.');
+      if (!ok) return;
+    }
+    S.conceptBusy = true;
+    try {
+      var now = new Date().toISOString();
+      var deviceId = (S.meta.cred && S.meta.cred.device_id) || '';
+      var payload = { requested_at: now, status: 'requested' };
+      if (deviceId) payload.device_id = deviceId;
+      var ev = D.makeEvent('concept_request', p.id, payload, Number(S.meta.cursor || 0));
+      ev.attempts = 0; ev.last_error = null;
+      S.outbox.push(ev);
+      await D.put('outbox', ev);
+      await setMeta('concept_req:' + p.id, { at: now, status: 'requested',
+                                             event_uuid: ev.event_uuid, device_id: deviceId });
+      toast(CONCEPT_TOAST);
+      renderAll();
+      if (S.session && !STATIC) syncNow(true);   /* sync pushes it; static host waits for one-tap */
+    } catch (e) {
+      toast('concept request failed: ' + e.message, true);
+    } finally {
+      S.conceptBusy = false;
+    }
+  }
+
   async function record(type, payload) {
     if (!S.current) return;
     var ev = D.makeEvent(type, S.current.id, payload, Number(S.meta.cursor || 0));
@@ -1172,6 +1230,21 @@
       (p.fit_reason ? '<div class="kv"><span class="k">why</span><span>' + esc(p.fit_reason) + '</span></div>' : '') +
       '<div class="actions">' + links + '</div></div>';
 
+    var conceptPending = conceptRequestPending(S.outbox, p.id);
+    var conceptLast = S.meta['concept_req:' + p.id] || null;
+    var conceptNote = '';
+    if (conceptPending.length) {
+      conceptNote = '<p class="muted small">2 concepts requested ' + fmt(conceptPending[0].created_at) +
+        ' · waiting for PC sync</p>';
+    } else if (conceptLast) {
+      conceptNote = '<p class="muted small">last requested ' + fmt(conceptLast.at) + ' · status ' +
+        esc(conceptLast.status || 'requested') + '</p>';
+    }
+    var conceptHtml = '<div class="card"><h3>Client concepts</h3>' + conceptNote +
+      '<button class="btn primary wide" data-act="concept-request"' +
+      (conceptPending.length ? ' disabled' : '') + '>Request 2 Concepts</button>' +
+      '<p class="muted small">saved offline in the outbox. concepts generate on the PC after sync. nothing is sent to the client.</p></div>';
+
     var actionButtons =
       '<div class="card"><h3>Record</h3><div class="actions">' +
       '<button class="btn ok" data-act="contacted">contacted</button>' +
@@ -1190,7 +1263,7 @@
         (a.notes ? ' · ' + esc(a.notes) : '') + '</span></div>';
     }).join('') || '<p class="muted small">no history</p>';
 
-    $('#prospect-detail').innerHTML = status + draftHtml + actionButtons +
+    $('#prospect-detail').innerHTML = status + conceptHtml + draftHtml + actionButtons +
       '<div class="card"><h3>History</h3>' + hist + '</div>';
   }
 
@@ -1465,6 +1538,7 @@
   function doAction(act) {
     if (!S.current) return;
     var p = S.current;
+    if (act === 'concept-request') return requestConcepts();
     if (act === 'contacted') {
       var chans = S.channels[p.id] || [];
       var kind = (chans.filter(function (c) { return c.kind === 'email'; })[0]) ? 'email'
@@ -1517,7 +1591,7 @@
   })();
 
   window.__autopilot = { state: S, syncNow: syncNow, oneTapSync: oneTapSync, lock: lock,
-                         saveSecretOnPhone: saveSecretOnPhone,
+                         saveSecretOnPhone: saveSecretOnPhone, requestConcepts: requestConcepts,
                          crypto: { wrapToken: wrapToken, unwrapToken: unwrapToken,
                                    iterations: PBKDF2_ITER },
                          testables: { decideSnapshotStatuses: decideSnapshotStatuses,
@@ -1533,5 +1607,7 @@
                                       buildAckItem: buildAckItem,
                                       snapshotSeqOf: snapshotSeqOf,
                                       sha256Hex: sha256Hex,
-                                      BASELINE_STATUS: BASELINE_STATUS } };
+                                      BASELINE_STATUS: BASELINE_STATUS,
+                                      conceptRequestPending: conceptRequestPending,
+                                      CONCEPT_TOAST: CONCEPT_TOAST } };
 })();
