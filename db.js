@@ -4,7 +4,7 @@
   'use strict';
 
   var DB_NAME = 'autopilot-mobile';
-  var DB_VERSION = 1;
+  var DB_VERSION = 2;
   var STORES = {
     prospects: { keyPath: 'id' },
     channels: { keyPath: 'key' },
@@ -13,6 +13,7 @@
     activity: { keyPath: 'uuid' },
     outbox: { keyPath: 'event_uuid' },
     conflicts: { keyPath: 'id' },
+    concept_requests: { keyPath: 'request_id' },
     meta: { keyPath: 'key' }
   };
 
@@ -32,6 +33,7 @@
             if (name === 'drafts') { s.createIndex('prospect_id', 'prospect_id'); }
             if (name === 'activity') { s.createIndex('prospect_id', 'prospect_id'); }
             if (name === 'outbox') { s.createIndex('state', 'state'); }
+            if (name === 'concept_requests') { s.createIndex('prospect_id', 'prospect_id'); }
           }
         });
       };

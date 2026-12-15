@@ -86,3 +86,10 @@ input[type=search],select{flex:1 1 140px;min-height:42px;border:1px solid var(--
 .pill.warn{background:#fdf1e3;color:#8a4708}
 .pill.bad{background:#fdecea;color:#8f1f16}
 .outbox-item{display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:7px 0;border-bottom:1px dashed #eef1f5}
+.concept-status{font-weight:700}
+.concept-sum{border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:8px 0;background:#fbfcff}
+.concept-sum-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px}
+.concept-summary-text{margin:0;white-space:pre-wrap;word-break:break-word;font:13px/1.5 inherit}
+.concept-briefs{margin-top:8px}
+.concept-briefs summary{cursor:pointer;color:var(--muted);font-size:13px}
+.concept-briefs .brief{border-left:3px solid var(--line);padding:4px 0 4px 10px;margin:8px 0}

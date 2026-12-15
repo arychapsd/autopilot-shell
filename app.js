@@ -4,6 +4,7 @@
   'use strict';
   var D = window.AutosDB;
   var S = { prospects: [], channels: {}, drafts: [], touches: [], activity: [], outbox: [],
+            conceptRequests: [],
             conflicts: [], meta: {}, current: null, view: 'today', campaign: null, q: '',
             syncing: false, session: null, pkgSecret: null, pkgSecretFp: null,
             pkgSecretProblem: null, conceptBusy: false };
@@ -81,6 +82,7 @@
     S.touches = await D.getAll('touches');
     S.activity = await D.getAll('activity');
     S.outbox = await D.getAll('outbox');
+    S.conceptRequests = await D.getAll('concept_requests');
     S.conflicts = await D.getAll('conflicts');
     var m = await D.getAll('meta');
     S.meta = {}; m.forEach(function (r) { S.meta[r.key] = r.value; });
@@ -115,6 +117,11 @@
     await D.putAll('activity', (b.activity || []).map(function (a) {
       return Object.assign({}, a, { uuid: a.uuid || ('pc-' + a.prospect_id + '-' + a.occurred_at) }); }));
     await D.putAll('conflicts', b.conflicts || []);
+    if (Array.isArray(b.concept_requests)) {
+      await D.clear('concept_requests');
+      await D.putAll('concept_requests', b.concept_requests);
+      S.conceptRequests = b.concept_requests.slice();
+    }
     await setMeta('cursor', b.seq);
     await setMeta('bootstrapped_at', new Date().toISOString());
     await setMeta('counts', b.counts);
@@ -866,6 +873,121 @@
     });
   }
 
+  var CONCEPT_STATUS_LABELS = { pending: 'Pending', generating: 'Generating', ready: 'Ready',
+                                failed: 'Failed', contacted: 'Contacted', completed: 'Completed' };
+
+  /* Pure: what the prospect detail should show for concept requests, read only from the local
+     IndexedDB mirror (S.conceptRequests) plus the local outbox/meta. No network reads. */
+  function conceptDisplayFor(prospectId) {
+    var rows = (S.conceptRequests || []).filter(function (r) {
+      return r && r.prospect_id === prospectId;
+    });
+    rows.sort(function (a, b) {
+      return String(b.requested_at || '').localeCompare(String(a.requested_at || ''));
+    });
+    var rec = rows[0] || null;
+    var pending = conceptRequestPending(S.outbox, prospectId);
+    var pendingAt = pending.length
+      ? ((pending[0].payload && pending[0].payload.requested_at) || pending[0].created_at || null)
+      : null;
+    var localOnly = pending.length && (!rec || (pendingAt && String(pendingAt) > String(rec.requested_at || '')));
+    if (localOnly) {
+      return { status: 'pending', status_label: 'Pending', source: 'local', requested_at: pendingAt,
+               concepts: [], summaries: [], followup: '', error: null, record: null,
+               has_pending: true };
+    }
+    if (rec) {
+      var status = rec.status || 'pending';
+      return { status: status, status_label: CONCEPT_STATUS_LABELS[status] || status,
+               source: 'pc', requested_at: rec.requested_at || null,
+               concepts: rec.concepts || [], summaries: rec.summaries || [],
+               followup: rec.followup_draft || '', error: rec.error || null, record: rec,
+               has_pending: !!pending.length };
+    }
+    var meta = S.meta && S.meta['concept_req:' + prospectId];
+    if (meta) {
+      return { status: 'pending', status_label: 'Pending', source: 'local',
+               requested_at: meta.at || null, concepts: [], summaries: [], followup: '',
+               error: null, record: null, has_pending: !!pending.length };
+    }
+    return null;
+  }
+
+  function copyTextOut(text, okMsg) {
+    if (!text) { toast('nothing to copy', true); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { toast(okMsg || 'copied'); })
+        .catch(function () { toast('copy failed', true); });
+      return;
+    }
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      var ok = document.execCommand('copy');
+      ta.remove();
+      toast(ok ? (okMsg || 'copied') : 'copy not available', !ok);
+    } catch (e) { toast('copy not available', true); }
+  }
+
+  function renderConceptRequestCard(p) {
+    var cd = conceptDisplayFor(p.id);
+    var pending = conceptRequestPending(S.outbox, p.id);
+    var html = '<div class="card"><h3>Client concepts</h3>';
+    if (cd) {
+      html += '<div class="kv"><span class="k">status</span><span class="concept-status st-' +
+        esc(cd.status) + '">' + esc(cd.status_label) + '</span></div>' +
+        '<div class="kv"><span class="k">requested</span><span>' + fmt(cd.requested_at) + '</span></div>';
+      if (cd.status === 'failed' && cd.error) {
+        html += '<p class="muted small">generation failed: ' + esc(cd.error) + '</p>';
+      }
+      if (cd.concepts && cd.concepts.length) {
+        for (var i = 0; i < cd.concepts.length; i++) {
+          var c = cd.concepts[i] || {};
+          var sum = (cd.summaries || [])[i] || '';
+          html += '<div class="concept-sum">' +
+            '<div class="concept-sum-head"><strong>' + esc(c.name || ('Concept ' + (i + 1))) + '</strong>' +
+            (sum ? '<button class="btn" data-act="concept-copy-summary" data-idx="' + i + '">Copy summary</button>' : '') +
+            '</div>' +
+            (sum ? '<pre class="concept-summary-text">' + esc(sum) + '</pre>'
+                 : '<p class="muted small">summary not generated for this earlier version</p>') +
+            '</div>';
+        }
+        if (cd.followup) {
+          html += '<div class="concept-sum"><div class="concept-sum-head"><strong>follow-up message</strong>' +
+            '<button class="btn" data-act="concept-copy-followup">Copy follow-up message</button></div>' +
+            '<pre class="concept-summary-text">' + esc(cd.followup) + '</pre></div>';
+        }
+        var briefs = '';
+        for (var j = 0; j < cd.concepts.length; j++) {
+          var cc = cd.concepts[j] || {};
+          briefs += '<div class="brief"><strong>' + esc(cc.name || ('Concept ' + (j + 1))) + '</strong>' +
+            '<div class="kv"><span class="k">idea</span><span>' + esc(cc.core_idea || '') + '</span></div>' +
+            '<div class="kv"><span class="k">layout</span><span>' + esc(cc.composition || '') + '</span></div>' +
+            '<div class="kv"><span class="k">type</span><span>' + esc(cc.typography || '') + '</span></div>' +
+            '<div class="kv"><span class="k">colour</span><span>' + esc(cc.palette || '') + '</span></div>' +
+            '<div class="kv"><span class="k">imagery</span><span>' + esc(cc.imagery || '') + '</span></div>' +
+            '<div class="kv"><span class="k">print</span><span>' + esc(cc.texture_treatment || '') + '</span></div>' +
+            '<div class="kv"><span class="k">garment</span><span>' + esc(cc.garment || '') + '</span></div>' +
+            '<div class="kv"><span class="k">why</span><span>' + esc(cc.why_it_fits || '') + '</span></div></div>';
+        }
+        html += '<details class="concept-briefs"><summary>Detailed creative briefs</summary>' + briefs + '</details>';
+      } else if (cd.status === 'pending' || cd.status === 'generating') {
+        html += '<p class="muted small">concepts will appear here after the PC generates them and the next snapshot syncs.</p>';
+      }
+    } else if (!pending.length) {
+      html += '<p class="muted small">no concept request yet</p>';
+    }
+    if (pending.length && !(cd && cd.concepts && cd.concepts.length)) {
+      html += '<p class="muted small">2 concepts requested ' + fmt(pending[0].created_at) +
+        ' · waiting for PC sync</p>';
+    }
+    html += '<button class="btn primary wide" data-act="concept-request"' +
+      (pending.length ? ' disabled' : '') + '>Request 2 Concepts</button>' +
+      '<p class="muted small">saved offline in the outbox. concepts generate on the PC after sync. nothing is sent to the client.</p></div>';
+    return html;
+  }
+
   async function requestConcepts() {
     if (!S.current) return;
     var p = S.current;
@@ -1231,19 +1353,7 @@
       '<div class="actions">' + links + '</div></div>';
 
     var conceptPending = conceptRequestPending(S.outbox, p.id);
-    var conceptLast = S.meta['concept_req:' + p.id] || null;
-    var conceptNote = '';
-    if (conceptPending.length) {
-      conceptNote = '<p class="muted small">2 concepts requested ' + fmt(conceptPending[0].created_at) +
-        ' · waiting for PC sync</p>';
-    } else if (conceptLast) {
-      conceptNote = '<p class="muted small">last requested ' + fmt(conceptLast.at) + ' · status ' +
-        esc(conceptLast.status || 'requested') + '</p>';
-    }
-    var conceptHtml = '<div class="card"><h3>Client concepts</h3>' + conceptNote +
-      '<button class="btn primary wide" data-act="concept-request"' +
-      (conceptPending.length ? ' disabled' : '') + '>Request 2 Concepts</button>' +
-      '<p class="muted small">saved offline in the outbox. concepts generate on the PC after sync. nothing is sent to the client.</p></div>';
+    var conceptHtml = renderConceptRequestCard(p);
 
     var actionButtons =
       '<div class="card"><h3>Record</h3><div class="actions">' +
@@ -1524,6 +1634,17 @@
       else toast('copy not available', true);
       return;
     }
+    if (t.dataset && t.dataset.act === 'concept-copy-summary') {
+      var cds = S.current ? conceptDisplayFor(S.current.id) : null;
+      var sidx = Number(t.dataset.idx || 0);
+      copyTextOut(cds && cds.summaries ? cds.summaries[sidx] : '', 'summary copied');
+      return;
+    }
+    if (t.dataset && t.dataset.act === 'concept-copy-followup') {
+      var cdf = S.current ? conceptDisplayFor(S.current.id) : null;
+      copyTextOut(cdf && cdf.followup ? cdf.followup : '', 'follow-up copied');
+      return;
+    }
     if (t.dataset && t.dataset.act) { doAction(t.dataset.act); return; }
   });
 
@@ -1592,6 +1713,7 @@
 
   window.__autopilot = { state: S, syncNow: syncNow, oneTapSync: oneTapSync, lock: lock,
                          saveSecretOnPhone: saveSecretOnPhone, requestConcepts: requestConcepts,
+                         applySnapshot: applySnapshot, renderProspect: renderProspect,
                          crypto: { wrapToken: wrapToken, unwrapToken: unwrapToken,
                                    iterations: PBKDF2_ITER },
                          testables: { decideSnapshotStatuses: decideSnapshotStatuses,
@@ -1609,5 +1731,7 @@
                                       sha256Hex: sha256Hex,
                                       BASELINE_STATUS: BASELINE_STATUS,
                                       conceptRequestPending: conceptRequestPending,
+                                      conceptDisplayFor: conceptDisplayFor,
+                                      CONCEPT_STATUS_LABELS: CONCEPT_STATUS_LABELS,
                                       CONCEPT_TOAST: CONCEPT_TOAST } };
 })();
