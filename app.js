@@ -129,6 +129,55 @@
     await setMeta('needs_snapshot', false);
   }
 
+  /* Safe repair for a snapshot already marked imported (for example one consumed by an older
+     cached shell before concept support existed): upsert concept requests that are missing or
+     newer, without touching outbox, credentials, meta import history or creating a second ack. */
+  function conceptSnapshotIsNewer(incoming, local) {
+    if (!local) return true;
+    if ((!local.concepts || !local.concepts.length) && incoming.concepts && incoming.concepts.length) return true;
+    if ((!local.summaries || !local.summaries.length) && incoming.summaries && incoming.summaries.length) return true;
+    if (incoming.generated_at && local.generated_at &&
+        String(incoming.generated_at) > String(local.generated_at)) return true;
+    if (incoming.latest_version && (!local.latest_version ||
+        Number(incoming.latest_version) > Number(local.latest_version))) return true;
+    return false;
+  }
+
+  async function mergeConceptSnapshot(list) {
+    if (!Array.isArray(list) || !list.length) {
+      return { updated: 0, total: (S.conceptRequests || []).length };
+    }
+    var local = await D.getAll('concept_requests');
+    var byId = {};
+    local.forEach(function (r) { byId[r.request_id] = r; });
+    var updated = 0;
+    for (var i = 0; i < list.length; i++) {
+      var inc = list[i];
+      if (!inc || !inc.request_id) continue;
+      if (conceptSnapshotIsNewer(inc, byId[inc.request_id])) {
+        await D.put('concept_requests', inc);
+        byId[inc.request_id] = inc;
+        updated++;
+      }
+    }
+    return { updated: updated, total: Object.keys(byId).length };
+  }
+
+  async function repairDuplicateSnapshot(out) {
+    var kind = out && out.header && out.header.kind;
+    if (kind !== 'bootstrap') return { status: 'not_bootstrap', refreshed: 0 };
+    var snap = out.body && out.body.items ? out.body.items[0] : null;
+    var list = snap ? snap.concept_requests : null;
+    if (!Array.isArray(list) || !list.length) return { status: 'no_concepts', refreshed: 0 };
+    var res = await mergeConceptSnapshot(list);
+    if (res.updated > 0) {
+      await loadLocal();
+      renderAll();
+    }
+    return { status: res.updated > 0 ? 'repaired' : 'up_to_date', refreshed: res.updated,
+             total: res.total };
+  }
+
   function applyChange(c) {
     var f = c.fields || {};
     if (c.entity === 'prospect') return D.put('prospects', Object.assign({ id: c.entity_id }, f,
@@ -470,7 +519,22 @@
         toast('events packages are imported on the PC', true); return;
       }
       var seen = await D.getOne('meta', 'apkg:' + out.header.package_id);
-      if (seen) { toast('already imported'); return; }
+      if (seen) {
+        /* Duplicate package: never re-ack or touch outbox/meta history, but a previously imported
+           bootstrap snapshot may carry concept requests missing locally (old cached shell import).
+           Re-select the same snapshot file to run the safe concept repair. */
+        try {
+          var rep = await repairDuplicateSnapshot(out);
+          if (rep.status === 'repaired') {
+            toast('already imported · concepts restored from snapshot (' + rep.refreshed + ')');
+          } else {
+            toast('already imported');
+          }
+        } catch (e) {
+          toast('already imported (concept repair failed: ' + e.message + ')', true);
+        }
+        return;
+      }
 
       if (out.body.identity) {
         var verdict = validateEnrollment(out.header, out.body, S.meta.cred);
@@ -1704,7 +1768,18 @@
         navigator.storage.persisted().then(function (ok) { setMeta('persisted', !!ok); });
       }
       if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('sw.js', { scope: './' }).catch(function () {});
+        var hadController = !!navigator.serviceWorker.controller;
+        var reloading = false;
+        navigator.serviceWorker.addEventListener('controllerchange', function () {
+          /* a new worker took over while the page still runs old code: reload once */
+          if (hadController && !reloading) {
+            reloading = true;
+            location.reload();
+          }
+        });
+        navigator.serviceWorker.register('sw.js', { scope: './' }).then(function (reg) {
+          if (reg && reg.update) reg.update().catch(function () {});
+        }).catch(function () {});
       }
     } catch (e) {
       $('#boot').textContent = 'failed to start: ' + e.message;
@@ -1714,6 +1789,7 @@
   window.__autopilot = { state: S, syncNow: syncNow, oneTapSync: oneTapSync, lock: lock,
                          saveSecretOnPhone: saveSecretOnPhone, requestConcepts: requestConcepts,
                          applySnapshot: applySnapshot, renderProspect: renderProspect,
+                         repairDuplicateSnapshot: repairDuplicateSnapshot,
                          crypto: { wrapToken: wrapToken, unwrapToken: unwrapToken,
                                    iterations: PBKDF2_ITER },
                          testables: { decideSnapshotStatuses: decideSnapshotStatuses,
@@ -1733,5 +1809,7 @@
                                       conceptRequestPending: conceptRequestPending,
                                       conceptDisplayFor: conceptDisplayFor,
                                       CONCEPT_STATUS_LABELS: CONCEPT_STATUS_LABELS,
+                                      mergeConceptSnapshot: mergeConceptSnapshot,
+                                      conceptSnapshotIsNewer: conceptSnapshotIsNewer,
                                       CONCEPT_TOAST: CONCEPT_TOAST } };
 })();
