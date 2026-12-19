@@ -32,6 +32,10 @@
     <div id="today-concepts-ready" class="list today-concepts"></div>
     <h2 class="sec">Pending concepts</h2>
     <div id="today-concepts-other" class="list today-concepts"></div>
+    <section id="today-queue" class="daily-queue">
+      <h2 class="sec">Daily action queue</h2>
+      <div id="queue-sections"></div>
+    </section>
     <h2 class="sec">Due now</h2>
     <div id="today-due" class="list"></div>
     <h2 class="sec">Latest activity</h2>
@@ -55,12 +59,18 @@
       <input id="q" type="search" placeholder="search">
       <select id="f-status"></select>
     </div>
+    <div id="list-note" class="muted small list-note" hidden></div>
     <div id="rows" class="list"></div>
   </section>
 
   <section id="view-prospect" class="view" hidden>
     <button class="btn" id="back-to-list">← back</button>
     <div id="prospect-detail"></div>
+  </section>
+
+  <section id="view-funnel" class="view" hidden>
+    <h2 class="sec">Outreach funnel</h2>
+    <div id="funnel-view"></div>
   </section>
 
   <section id="view-activity" class="view" hidden>
@@ -76,6 +86,7 @@
 
 <nav class="tabs">
   <button class="tab active" data-view="today">Today</button>
+  <button class="tab" data-view="funnel">Funnel</button>
   <button class="tab" data-view="campaigns">Campaigns</button>
   <button class="tab" data-view="activity">Activity</button>
   <button class="tab" data-view="sync">Sync</button>

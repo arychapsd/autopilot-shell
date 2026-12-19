@@ -4,8 +4,9 @@
   'use strict';
   var D = window.AutosDB;
   var S = { prospects: [], channels: {}, drafts: [], touches: [], activity: [], outbox: [],
-            conceptRequests: [],
+            conceptRequests: [], outreachEvents: [], followups: [],
             conflicts: [], meta: {}, current: null, view: 'today', campaign: null, q: '',
+            stageFilter: null, funnelPeriod: 'all',
             syncing: false, session: null, pkgSecret: null, pkgSecretFp: null,
             pkgSecretProblem: null, conceptBusy: false };
 
@@ -83,6 +84,8 @@
     S.activity = await D.getAll('activity');
     S.outbox = await D.getAll('outbox');
     S.conceptRequests = await D.getAll('concept_requests');
+    S.outreachEvents = await D.getAll('outreach_events');
+    S.followups = await D.getAll('followups');
     S.conflicts = await D.getAll('conflicts');
     var m = await D.getAll('meta');
     S.meta = {}; m.forEach(function (r) { S.meta[r.key] = r.value; });
@@ -105,6 +108,16 @@
     var conceptDecision = decideConceptStatuses(
       b.concept_requests || [], S.conceptRequests || [],
       S.outbox.filter(function (e) { return e.state !== 'done'; }));
+    var pendingOutbox = {};
+    S.outbox.filter(function (e) { return e.state !== 'done'; }).forEach(function (e) {
+      pendingOutbox[e.event_uuid] = 1;
+    });
+    var localEvents = (S.outreachEvents || []).filter(function (e) {
+      return e && e._local && e._outbox_uuid && pendingOutbox[e._outbox_uuid];
+    });
+    var localFollowups = (S.followups || []).filter(function (f) {
+      return f && f._local;
+    });
     await D.clear('prospects'); await D.clear('channels'); await D.clear('drafts');
     await D.clear('touches'); await D.clear('activity'); await D.clear('conflicts');
     await D.putAll('prospects', (b.prospects || []).map(function (p) {
@@ -134,6 +147,37 @@
       await D.clear('concept_requests');
       await D.putAll('concept_requests', mergedConcepts);
       S.conceptRequests = mergedConcepts.slice();
+    }
+    if (Array.isArray(b.outreach_events)) {
+      var incomingEvents = {};
+      b.outreach_events.forEach(function (e) { incomingEvents[e.event_uuid] = 1; });
+      var mergedEvents = b.outreach_events.slice();
+      localEvents.forEach(function (e) {
+        if (!incomingEvents[e.event_uuid]) mergedEvents.push(e);
+      });
+      await D.clear('outreach_events');
+      await D.putAll('outreach_events', mergedEvents);
+      S.outreachEvents = mergedEvents.slice();
+    }
+    if (Array.isArray(b.followups)) {
+      var incomingFu = {};
+      var mergedFu = b.followups.map(function (f) { incomingFu[f.followup_id] = 1; return f; });
+      localFollowups.forEach(function (lf) {
+        var inc = mergedFu.filter(function (x) { return x.followup_id === lf.followup_id; })[0];
+        if (!inc) {
+          mergedFu.push(lf);
+        } else if (!inc.draft_text && lf.draft_text) {
+          inc.draft_text = lf.draft_text;
+          inc.status = lf.status || inc.status;
+          inc.generated_at = lf.generated_at || inc.generated_at;
+        } else if ((lf.status === 'sent' || lf.status === 'skipped') &&
+                   ['sent', 'skipped'].indexOf(inc.status) < 0) {
+          inc.status = lf.status; inc.sent_at = lf.sent_at || inc.sent_at;
+        }
+      });
+      await D.clear('followups');
+      await D.putAll('followups', mergedFu);
+      S.followups = mergedFu.slice();
     }
     await setMeta('cursor', b.seq);
     await setMeta('bootstrapped_at', new Date().toISOString());
@@ -1099,15 +1143,30 @@
       html += '<p class="muted small">2 concepts requested ' + fmt(pending[0].created_at) +
         ' · waiting for PC sync</p>';
     }
+    if (cd && cd.record && cd.record.request_id) {
+      var crid = cd.record.request_id;
+      if (cd.status === 'ready') {
+        html += '<div class="actions">' +
+          '<button class="btn ok" data-act="concept-mark-sent" data-id="' + esc(crid) +
+          '">Mark concepts sent</button>' +
+          '<button class="btn" data-act="snooze">Snooze</button></div>';
+      } else if (cd.status === 'contacted' || cd.status === 'completed') {
+        html += '<div class="actions">' +
+          '<button class="btn" data-act="copy-followup" data-seq="concept" data-step="1">Copy concept follow-up 1</button>' +
+          '<button class="btn" data-act="copy-followup" data-seq="concept" data-step="2">Copy concept follow-up 2</button>' +
+          '<button class="btn" data-act="log-feedback" data-id="' + esc(crid) + '">Log feedback</button>' +
+          '<button class="btn" data-act="snooze">Snooze</button></div>';
+      }
+    }
     html += '<button class="btn primary wide" data-act="concept-request"' +
       (pending.length ? ' disabled' : '') + '>Request 2 Concepts</button>' +
       '<p class="muted small">saved offline in the outbox. concepts generate on the PC after sync. nothing is sent to the client.</p></div>';
     return html;
   }
 
-  async function requestConcepts() {
-    if (!S.current) return;
-    var p = S.current;
+  async function requestConcepts(pArg) {
+    var p = pArg || S.current;
+    if (!p) return;
     if (S.conceptBusy) return;
     var pending = conceptRequestPending(S.outbox, p.id);
     if (pending.length) {
@@ -1131,6 +1190,10 @@
       await D.put('outbox', ev);
       await setMeta('concept_req:' + p.id, { at: now, status: 'requested',
                                              event_uuid: ev.event_uuid, device_id: deviceId });
+      await appendLocalOutreachEvent(ev.event_uuid, ev.event_uuid, 'concept_requested', p, {
+        occurred_at: now, notes: 'requested on device ' + (deviceId || 'mobile'),
+        metadata: { priority: 'HIGH', source: 'concept_request' }
+      });
       toast(CONCEPT_TOAST);
       renderAll();
       if (S.session && !STATIC) syncNow(true);   /* sync pushes it; static host waits for one-tap */
@@ -1143,14 +1206,53 @@
 
   async function record(type, payload) {
     if (!S.current) return;
-    var ev = D.makeEvent(type, S.current.id, payload, Number(S.meta.cursor || 0));
+    var p = S.current;
+    var now = new Date().toISOString();
+    var ev = D.makeEvent(type, p.id, payload, Number(S.meta.cursor || 0));
     ev.attempts = 0; ev.last_error = null;
     S.outbox.push(ev);
     await D.put('outbox', ev);
-    if (type === 'contacted' || type === 'call_outcome') { S.current.status = 'sent'; }
-    if (type === 'interest' && payload.status) { S.current.status = payload.status; }
-    if (type === 'opt_out') { S.current.status = 'opted_out'; }
-    await D.put('prospects', S.current);
+    var channel = payload.channel || preferredChannelFor(p);
+    var logs = [];
+    if (type === 'contacted') {
+      p.status = 'sent'; p.touch_count = (Number(p.touch_count) || 0) + 1; p.last_touch = now;
+      logs.push({ type: 'initial_message_sent', fields: {
+        channel: channel, occurred_at: payload.occurred_at || now,
+        notes: payload.notes || '', metadata: { outcome: payload.outcome || 'sent_manually' } } });
+    } else if (type === 'call_outcome') {
+      p.status = 'sent'; p.touch_count = (Number(p.touch_count) || 0) + 1; p.last_touch = now;
+      logs.push({ type: 'initial_message_sent', fields: {
+        channel: 'phone', occurred_at: payload.occurred_at || now,
+        metadata: { outcome: payload.outcome || 'call_logged' } } });
+    } else if (type === 'reply') {
+      p.reply_state = 'replied';
+      var rtarget = { replied: 'replied', interested: 'interested',
+        not_interested: 'not_interested', optout: 'opted_out', bounced: 'not_interested' }[payload.outcome || 'replied'] || 'replied';
+      p.status = rtarget;
+      logs.push({ type: 'reply_logged', fields: {
+        channel: channel, occurred_at: payload.occurred_at || now, notes: payload.notes || '',
+        metadata: { outcome: payload.outcome || 'replied' } } });
+    } else if (type === 'interest' && payload.status) {
+      p.status = payload.status;
+      logs.push({ type: payload.status === 'not_interested' ? 'not_interested' : payload.status,
+        fields: { channel: channel, occurred_at: now, notes: payload.notes || '',
+          metadata: { status: payload.status } } });
+    } else if (type === 'opt_out') {
+      p.status = 'opted_out'; p.reply_state = 'optout';
+      logs.push({ type: 'opt_out', fields: { channel: channel, occurred_at: now,
+        notes: payload.notes || 'opted out', metadata: {} } });
+    } else if (type === 'followup') {
+      logs.push({ type: 'followup_scheduled', fields: {
+        channel: channel, occurred_at: now, notes: payload.notes || '',
+        metadata: { due_date: payload.date, sequence: payload.sequence || null,
+                    step: payload.step || null } } });
+    }
+    if (type === 'followup' && payload.date) { p.next_action = payload.date; }
+    p._optimistic = true;
+    await D.put('prospects', p);
+    for (var li = 0; li < logs.length; li++) {
+      await appendLocalOutreachEvent(ev.event_uuid, ev.event_uuid, logs[li].type, p, logs[li].fields || {});
+    }
     toast('saved offline');
     renderAll();
     if (S.session && !STATIC) syncNow(true);      /* on a static host, one-tap Sync sends the package */
@@ -1413,6 +1515,921 @@
     show('list');
   }
 
+  /* ---------- v15 outreach engine (mirrors app/outreach_engine.py) ---------- */
+  var OUTREACH_EVENTS = ['prospect_added', 'initial_draft_generated', 'initial_draft_copied',
+    'initial_message_sent', 'reply_logged', 'concept_requested', 'concepts_generated',
+    'concepts_copied', 'concepts_sent', 'followup_draft_generated', 'followup_copied',
+    'followup_sent', 'snoozed', 'interested', 'won', 'lost', 'no_response', 'stage_changed',
+    'followup_scheduled', 'followup_skipped', 'concept_feedback', 'concept_completed',
+    'concept_status_updated', 'not_interested', 'opt_out'];
+  var OUTREACH_LABELS = {
+    prospect_added: 'Prospect added', initial_draft_generated: 'Initial draft generated',
+    initial_draft_copied: 'Initial draft copied',
+    initial_message_sent: 'Initial message marked sent', reply_logged: 'Reply logged',
+    concept_requested: 'Concept request created', concepts_generated: 'Concepts generated',
+    concepts_copied: 'Concepts copied', concepts_sent: 'Concepts marked sent',
+    followup_draft_generated: 'Follow-up draft generated', followup_copied: 'Follow-up copied',
+    followup_sent: 'Follow-up marked sent', snoozed: 'Snoozed',
+    interested: 'Marked interested', won: 'Marked won', lost: 'Marked lost',
+    no_response: 'Marked no response', stage_changed: 'Stage changed',
+    followup_scheduled: 'Follow-up scheduled', followup_skipped: 'Follow-up skipped',
+    concept_feedback: 'Concept feedback logged', concept_completed: 'Concept request completed',
+    concept_status_updated: 'Concept status updated', not_interested: 'Marked not interested',
+    opt_out: 'Opted out'
+  };
+  var INITIAL_STEPS = [[1, 3], [2, 7]];
+  var CONCEPT_STEPS = [[1, 2], [2, 5]];
+  var NO_RESPONSE_DAY = 10;
+  var CONCEPT_DECISION_DAY = 10;
+  var FUNNEL_STAGES = [
+    ['all_prospects', 'All prospects'], ['contacted', 'Contacted'], ['replied', 'Replied'],
+    ['concepts_requested', 'Concepts requested'], ['concepts_generated', 'Concepts generated'],
+    ['concepts_sent', 'Concepts sent'], ['interested', 'Interested'], ['won', 'Won']
+  ];
+  var CONVERSION_PAIRS = [['contacted', 'all_prospects'], ['replied', 'contacted'],
+    ['concepts_requested', 'replied'], ['concepts_generated', 'concepts_requested'],
+    ['concepts_sent', 'concepts_generated'], ['interested', 'concepts_sent'],
+    ['won', 'interested']];
+  var FUNNEL_CAMPAIGNS = { apparel: 'Apparel / Tees', ulwe: 'Ulwe Calls' };
+  var CONTACTED_STATUSES = ['sent', 'replied', 'follow_up_due', 'interested', 'won', 'lost',
+                            'not_interested', 'opted_out'];
+  var OUTREACH_TERMINAL = ['won', 'lost', 'not_interested', 'opted_out'];
+
+  function parseMs(v) {
+    if (!v) return NaN;
+    var t = Date.parse(String(v));
+    return isNaN(t) ? NaN : t;
+  }
+  function localDayKey(ms) {
+    var d = new Date(ms);
+    return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+  }
+  function localDayStartMs(ms) {
+    var d = new Date(ms);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  }
+  function pctVal(num, den) {
+    if (!den) return null;
+    return Math.round((num / den) * 1000) / 10;
+  }
+  function prospectById(pid) {
+    return (S.prospects || []).filter(function (p) { return p.id === pid; })[0] || null;
+  }
+  function outreachEventsFor(pid) {
+    return (S.outreachEvents || []).filter(function (e) { return e && e.prospect_id === pid; });
+  }
+  function eventTypesOf(events) {
+    var t = {};
+    (events || []).forEach(function (e) {
+      if (!e) return;
+      (t[e.event_type] = t[e.event_type] || []).push(e);
+    });
+    return t;
+  }
+  function sortedEventsByTime(events) {
+    return (events || []).slice().sort(function (a, b) {
+      var am = parseMs(a.occurred_at), bm = parseMs(b.occurred_at);
+      if (isNaN(am) || isNaN(bm)) return String(a.occurred_at || '').localeCompare(String(b.occurred_at || ''));
+      return am - bm;
+    });
+  }
+  function preferredChannelFor(p) {
+    var chans = (S.channels && S.channels[p.id]) || [];
+    var kinds = chans.map(function (c) { return c.kind; });
+    for (var i = 0; i < ['instagram', 'email', 'phone'].length; i++) {
+      if (kinds.indexOf(['instagram', 'email', 'phone'][i]) >= 0) return ['instagram', 'email', 'phone'][i];
+    }
+    return 'email';
+  }
+  function deterministicDraft(p, sequence, step) {
+    var name = (p && p.name || 'there').trim();
+    var category = (p && p.category || '').trim();
+    if (sequence === 'initial') {
+      if (Number(step) === 1) {
+        return 'hey ' + name + ' team, just following up on the note i sent a few days ' +
+          'back. if the timing works id love to hear what you think about working on ' +
+          'something for the brand. happy to share a couple of ideas whenever you are ready.';
+      }
+      return 'hey, quick bump in case my earlier note got buried. no pressure at all, just let ' +
+        'me know if you would like me to put together a couple of direction ideas for ' + name + '.';
+    }
+    if (Number(step) === 1) {
+      return 'hey, just checking if you had a look at the two directions i shared earlier for ' +
+        name + '. curious which one feels closer to what you have in mind.';
+    }
+    var tail = category ? ' for ' + category : '';
+    return 'hey, quick nudge on those two directions' + tail + '. if neither feels quite right, ' +
+      'tell me what you would want different and i can take another pass. happy to talk it ' +
+      'through on a quick call if that is easier.';
+  }
+  function followupIdFor(pid, sequence, step) {
+    return 'fu:' + pid + ':' + sequence + ':' + Number(step);
+  }
+  function followupRowFor(pid, sequence, step) {
+    var fid = followupIdFor(pid, sequence, step);
+    return (S.followups || []).filter(function (f) { return f && f.followup_id === fid; })[0] || null;
+  }
+
+  function latestOutcomeNoResponse(events) {
+    var last = null;
+    sortedEventsByTime(events).forEach(function (e) {
+      if (['no_response', 'reply_logged', 'interested', 'won', 'lost', 'not_interested',
+           'opt_out'].indexOf(e.event_type) >= 0) last = e.event_type;
+    });
+    return last === 'no_response';
+  }
+  function scheduleFor(p, nowMs) {
+    var now = nowMs || Date.now();
+    var pid = p.id;
+    var events = sortedEventsByTime(outreachEventsFor(pid));
+    var types = eventTypesOf(events);
+    var status = p.status || 'new';
+    var replied = !!(types.reply_logged && types.reply_logged.length);
+    var interestEv = !!(types.interested && types.interested.length);
+    var noResp = latestOutcomeNoResponse(events);
+    var terminalOutcome = OUTREACH_TERMINAL.indexOf(status) >= 0 ||
+      !!(types.won && types.won.length) || !!(types.lost && types.lost.length) ||
+      !!(types.not_interested && types.not_interested.length) ||
+      !!(types.opt_out && types.opt_out.length) || noResp;
+    var stopInitial = terminalOutcome || status === 'interested' || interestEv || replied;
+    var csEvs = types.concepts_sent || [];
+    var csTrigger = csEvs.length ? parseMs(csEvs[0].occurred_at) : NaN;
+    var repliedAfterConcepts = false;
+    if (!isNaN(csTrigger)) {
+      repliedAfterConcepts = (types.reply_logged || []).some(function (e) {
+        return parseMs(e.occurred_at) > parseMs(csEvs[0].occurred_at);
+      });
+    }
+    var stopConcept = terminalOutcome || repliedAfterConcepts;
+    var stop = stopInitial;
+    var fmap = {};
+    (S.followups || []).filter(function (f) { return f && f.prospect_id === pid; })
+      .forEach(function (f) { fmap[f.sequence + ':' + Number(f.step)] = f; });
+    var sentSkip = {};
+    events.forEach(function (e) {
+      if (e.event_type !== 'followup_sent' && e.event_type !== 'followup_skipped') return;
+      var meta = e.metadata || {};
+      var seq = meta.sequence;
+      var step = Number(meta.step || e.sequence_no || 0);
+      if (seq && step) sentSkip[seq + ':' + step] = parseMs(e.occurred_at);
+    });
+    Object.keys(fmap).forEach(function (k) {
+      var f = fmap[k];
+      if ((f.status === 'sent' || f.status === 'skipped') && sentSkip[k] === undefined) {
+        var ts = parseMs(f.sent_at) || parseMs(f.updated_at);
+        if (!isNaN(ts)) sentSkip[k] = ts;
+      }
+    });
+    function snoozeOverride(seq, triggerMs, lastDoneMs) {
+      var floor = Math.max(triggerMs || 0, lastDoneMs || 0);
+      var best = null;
+      events.forEach(function (e) {
+        if (e.event_type !== 'snoozed' && e.event_type !== 'followup_scheduled') return;
+        var meta = e.metadata || {};
+        if (meta.sequence && meta.sequence !== seq) return;
+        var due = parseMs(meta.due_date), occ = parseMs(e.occurred_at);
+        if (isNaN(due) || isNaN(occ)) return;
+        if (floor && occ < floor) return;
+        if (!best || occ >= best[0]) best = [occ, due];
+      });
+      return best ? best[1] : null;
+    }
+    function dueState(dueMs, nowVal) {
+      var dd = localDayKey(dueMs), nd = localDayKey(nowVal);
+      if (dueMs <= nowVal) return dd < nd ? 'overdue' : (dd === nd ? 'due_today' : 'overdue');
+      return dd === nd ? 'due_today' : 'upcoming';
+    }
+    function itemFor(kind, seq, step, triggerMs, days, lastDone) {
+      var due = triggerMs + days * 86400000;
+      var ov = snoozeOverride(seq, triggerMs, lastDone);
+      if (ov !== null) due = ov;
+      var f = fmap[seq + ':' + step];
+      return { kind: kind, prospect_id: pid, campaign: p.campaign, name: p.name,
+               status: status, sequence: seq, step: step,
+               due_at: new Date(due).toISOString(), state: dueState(due, now),
+               followup_id: followupIdFor(pid, seq, step),
+               draft_ready: !!(f && f.draft_text), draft_text: (f && f.draft_text) || '',
+               channel: (f && f.channel) || null };
+    }
+    var items = [];
+    var initEvs = types.initial_message_sent || [];
+    var trigger = initEvs.length ? parseMs(initEvs[0].occurred_at) : NaN;
+    if (isNaN(trigger) && ((p.touch_count || 0) > 0 || CONTACTED_STATUSES.indexOf(status) >= 0) &&
+        p.last_touch) trigger = parseMs(p.last_touch);
+    if (!isNaN(trigger) && !stopInitial) {
+      var lastDone = trigger;
+      Object.keys(sentSkip).forEach(function (k) {
+        if (k.indexOf('initial:') === 0 && !isNaN(sentSkip[k]) && sentSkip[k] > lastDone) lastDone = sentSkip[k];
+      });
+      var next = null;
+      for (var i = 0; i < INITIAL_STEPS.length; i++) {
+        if (sentSkip['initial:' + INITIAL_STEPS[i][0]] !== undefined) continue;
+        next = INITIAL_STEPS[i]; break;
+      }
+      if (next) items.push(itemFor('initial_followup', 'initial', next[0], trigger, next[1], lastDone));
+      var nrDue = trigger + NO_RESPONSE_DAY * 86400000;
+      if (localDayKey(now) >= localDayKey(nrDue)) {
+        items.push({ kind: 'no_response_due', prospect_id: pid, campaign: p.campaign,
+          name: p.name, status: status, sequence: 'initial', step: null,
+          due_at: new Date(nrDue).toISOString(), state: dueState(nrDue, now),
+          followup_id: null, draft_ready: false, channel: null });
+      }
+    }
+    if (!isNaN(csTrigger) && !stopConcept) {
+      var lastDoneC = csTrigger;
+      Object.keys(sentSkip).forEach(function (k) {
+        if (k.indexOf('concept:') === 0 && !isNaN(sentSkip[k]) && sentSkip[k] > lastDoneC) lastDoneC = sentSkip[k];
+      });
+      var nextC = null;
+      for (var j = 0; j < CONCEPT_STEPS.length; j++) {
+        if (sentSkip['concept:' + CONCEPT_STEPS[j][0]] !== undefined) continue;
+        nextC = CONCEPT_STEPS[j]; break;
+      }
+      if (nextC) items.push(itemFor('concept_followup', 'concept', nextC[0], csTrigger, nextC[1], lastDoneC));
+      var decisionDue = csTrigger + CONCEPT_DECISION_DAY * 86400000;
+      if (localDayKey(now) >= localDayKey(decisionDue)) {
+        items.push({ kind: 'concept_decision', prospect_id: pid, campaign: p.campaign,
+          name: p.name, status: status, sequence: 'concept', step: null,
+          due_at: new Date(decisionDue).toISOString(), state: dueState(decisionDue, now),
+          followup_id: null, draft_ready: false, channel: null });
+      }
+    }
+    return { items: items, cancelled: stop, no_response: noResp, replied: replied,
+             terminal: terminalOutcome };
+  }
+
+  function outreachStageOf(p) {
+    var events = outreachEventsFor(p.id);
+    var types = eventTypesOf(events);
+    var reqs = (S.conceptRequests || []).filter(function (r) { return r && r.prospect_id === p.id; });
+    var req = reqs.slice().sort(function (a, b) {
+      return parseMs(b.requested_at) - parseMs(a.requested_at);
+    })[0];
+    if (p.status === 'won' || (types.won && types.won.length)) return 'won';
+    if (p.status === 'lost' || p.status === 'not_interested' || p.status === 'opted_out' ||
+        types.lost || types.not_interested || types.opt_out) return 'lost';
+    if (latestOutcomeNoResponse(events)) return 'no_response';
+    if (p.status === 'interested' || (types.interested && types.interested.length)) return 'interested';
+    if (req && req.status === 'ready') return 'concepts_ready';
+    if (req && (req.status === 'contacted' || req.status === 'completed')) return 'concepts_sent';
+    if (types.concepts_sent && types.concepts_sent.length) return 'concepts_sent';
+    if (req && (req.status === 'pending' || req.status === 'generating' || req.status === 'failed')) return 'concepts_pending';
+    if (p.status === 'replied' || (types.reply_logged && types.reply_logged.length)) return 'replied';
+    if (p.status === 'sent' || CONTACTED_STATUSES.indexOf(p.status) >= 0 || (p.touch_count || 0) > 0 ||
+        (types.initial_message_sent && types.initial_message_sent.length)) return 'contacted';
+    return 'new';
+  }
+  var STAGE_LABELS = { new: 'New', contacted: 'Contacted', replied: 'Replied',
+    concepts_pending: 'Concepts pending', concepts_ready: 'Concepts ready',
+    concepts_sent: 'Concepts sent', interested: 'Interested', won: 'Won', lost: 'Lost',
+    no_response: 'No response' };
+
+  function buildFunnelData(nowMs) {
+    var now = nowMs || Date.now();
+    var events = S.outreachEvents || [];
+    var evBy = {}, actBy = {}, reqBy = {};
+    events.forEach(function (e) { if (e && e.prospect_id) (evBy[e.prospect_id] = evBy[e.prospect_id] || []).push(e); });
+    (S.activity || []).forEach(function (a) { if (a && a.prospect_id) (actBy[a.prospect_id] = actBy[a.prospect_id] || []).push(a); });
+    (S.conceptRequests || []).forEach(function (r) { if (r && r.prospect_id) (reqBy[r.prospect_id] = reqBy[r.prospect_id] || []).push(r); });
+    var nrMap = {};
+    Object.keys(evBy).forEach(function (pid) {
+      var last = null;
+      sortedEventsByTime(evBy[pid]).forEach(function (e) {
+        if (['no_response', 'reply_logged', 'interested', 'won', 'lost', 'not_interested',
+             'opt_out'].indexOf(e.event_type) >= 0) last = e.event_type;
+      });
+      if (last === 'no_response') nrMap[pid] = true;
+    });
+    function setsFor(p) {
+      var pid = p.id;
+      var evs = evBy[pid] || [];
+      var types = eventTypesOf(evs);
+      var acts = actBy[pid] || [];
+      var actKinds = acts.map(function (a) { return a.kind; });
+      var reqs = reqBy[pid] || [];
+      var status = p.status || 'new';
+      var contacted = !!((types.initial_message_sent && types.initial_message_sent.length) ||
+        (types.concepts_sent && types.concepts_sent.length) || actKinds.indexOf('contacted') >= 0 ||
+        CONTACTED_STATUSES.indexOf(status) >= 0 || (p.touch_count || 0) > 0 || p.last_touch);
+      var replied = !!((types.reply_logged && types.reply_logged.length) ||
+        actKinds.indexOf('reply') >= 0 || status === 'replied');
+      var conceptsReq = !!(reqs.length || (types.concept_requested && types.concept_requested.length));
+      var conceptsGen = !!((types.concepts_generated && types.concepts_generated.length) ||
+        reqs.some(function (r) { return (Number(r.latest_version) || 0) > 0 ||
+          (r.concepts && r.concepts.length > 0); }));
+      var conceptsSent = !!((types.concepts_sent && types.concepts_sent.length) ||
+        reqs.some(function (r) { return r.status === 'contacted' || !!r.contacted_at; }));
+      var interested = !!((types.interested && types.interested.length) ||
+        status === 'interested' || status === 'won' || actKinds.indexOf('interested') >= 0 ||
+        (types.won && types.won.length));
+      var won = !!((types.won && types.won.length) || status === 'won');
+      var lost = !!((types.lost && types.lost.length) ||
+        (types.not_interested && types.not_interested.length) ||
+        (types.opt_out && types.opt_out.length) ||
+        ['lost', 'not_interested', 'opted_out'].indexOf(status) >= 0);
+      return { all_prospects: true, contacted: contacted, replied: replied,
+        concepts_requested: conceptsReq, concepts_generated: conceptsGen,
+        concepts_sent: conceptsSent, interested: interested, won: won, lost: lost,
+        no_response: !!nrMap[pid] };
+    }
+    var funnels = {}, metricsBy = {}, stagePass = {};
+    Object.keys(FUNNEL_CAMPAIGNS).forEach(function (camp) {
+      var plist = (S.prospects || []).filter(function (p) { return p.campaign === camp; });
+      var counts = {}, pass = {}, lost = 0, nr = 0;
+      FUNNEL_STAGES.forEach(function (st) { counts[st[0]] = 0; pass[st[0]] = {}; });
+      plist.forEach(function (p) {
+        var s = setsFor(p);
+        FUNNEL_STAGES.forEach(function (st) { if (s[st[0]]) { counts[st[0]] += 1; pass[st[0]][p.id] = 1; } });
+        if (s.lost) lost += 1;
+        if (s.no_response) nr += 1;
+      });
+      stagePass[camp] = pass;
+      var conversions = {};
+      CONVERSION_PAIRS.forEach(function (pair) {
+        conversions[pair[0]] = pctVal(counts[pair[0]], counts[pair[1]]);
+      });
+      funnels[camp] = { campaign: camp, label: FUNNEL_CAMPAIGNS[camp],
+        stages: FUNNEL_STAGES.map(function (st) { return { key: st[0], label: st[1], count: counts[st[0]] }; }),
+        counts: counts, conversions: conversions,
+        overall_conversion_pct: pctVal(counts.won, counts.all_prospects),
+        outcomes: { lost: lost, no_response: nr } };
+      var campEvents = events.filter(function (e) { return e.campaign === camp; });
+      var sched = [];
+      plist.forEach(function (p) { sched = sched.concat(scheduleFor(p, now).items); });
+      metricsBy[camp] = metricsFor(plist.length, campEvents, counts, conversions, sched, lost, nr);
+    });
+    var allCounts = {}, allPl = S.prospects || [], allSched = [];
+    FUNNEL_STAGES.forEach(function (st) {
+      allCounts[st[0]] = (funnels.apparel ? funnels.apparel.counts[st[0]] : 0) +
+        (funnels.ulwe ? funnels.ulwe.counts[st[0]] : 0);
+    });
+    allPl.forEach(function (p) { allSched = allSched.concat(scheduleFor(p, now).items); });
+    var allOutcomes = { lost: (funnels.apparel ? funnels.apparel.outcomes.lost : 0) +
+      (funnels.ulwe ? funnels.ulwe.outcomes.lost : 0),
+      no_response: (funnels.apparel ? funnels.apparel.outcomes.no_response : 0) +
+      (funnels.ulwe ? funnels.ulwe.outcomes.no_response : 0) };
+    var allConv = {};
+    CONVERSION_PAIRS.forEach(function (pair) { allConv[pair[0]] = pctVal(allCounts[pair[0]], allCounts[pair[1]]); });
+    var metrics = metricsFor(allPl.length, events, allCounts, allConv, allSched,
+      allOutcomes.lost, allOutcomes.no_response);
+    metrics.by_campaign = metricsBy;
+    var periods = {};
+    var dayStart = localDayStartMs(now);
+    [['today', 0], ['7d', 7], ['30d', 30], ['all', null]].forEach(function (per) {
+      var start = per[1] === null ? null : (per[1] === 0 ? dayStart : now - per[1] * 86400000);
+      var rows = events.filter(function (e) {
+        var ms = parseMs(e.occurred_at);
+        if (isNaN(ms)) return false;
+        if (start !== null && (ms < start || ms > now)) return false;
+        return true;
+      });
+      periods[per[0]] = periodCounts(rows, start, now);
+    });
+    return { generated_at: new Date(now).toISOString(), funnels: funnels, metrics: metrics,
+      metrics_by_campaign: metricsBy, periods: periods, schedule: allSched,
+      daily_queue: buildDailyQueueJS(now), _stagePass: stagePass,
+      counts: { outreach_events: events.length, followups: (S.followups || []).length } };
+  }
+  function metricsFor(total, events, counts, conversions, sched, lost, nr) {
+    var evCount = {};
+    (events || []).forEach(function (e) { evCount[e.event_type] = (evCount[e.event_type] || 0) + 1; });
+    var follow = (sched || []).filter(function (s) { return s.kind === 'initial_followup' || s.kind === 'concept_followup'; });
+    return {
+      total_prospects: total,
+      contacted_unique: counts.contacted,
+      initial_messages_sent: evCount.initial_message_sent || 0,
+      replies_received: evCount.reply_logged || 0,
+      reply_rate_pct: pctVal(counts.replied, counts.contacted),
+      concepts_requested: counts.concepts_requested,
+      concepts_requested_events: evCount.concept_requested || 0,
+      concepts_generated: counts.concepts_generated,
+      concepts_generated_events: evCount.concepts_generated || 0,
+      concepts_sent: counts.concepts_sent,
+      concepts_sent_events: evCount.concepts_sent || 0,
+      interested: counts.interested, won: counts.won, lost: lost, no_response: nr,
+      followups_sent: evCount.followup_sent || 0,
+      followups_overdue: follow.filter(function (s) { return s.state === 'overdue'; }).length,
+      followups_due_today: follow.filter(function (s) { return s.state === 'due_today'; }).length,
+      reply_rate_conversion_pct: conversions.replied === undefined ? null : conversions.replied,
+      won_conversion_pct: pctVal(counts.won, total),
+      event_counts: evCount
+    };
+  }
+  function periodCounts(rows, start, now) {
+    var c = {}, byCamp = { apparel: {}, ulwe: {} };
+    rows.forEach(function (e) {
+      c[e.event_type] = (c[e.event_type] || 0) + 1;
+      if (byCamp[e.campaign]) byCamp[e.campaign][e.event_type] = (byCamp[e.campaign][e.event_type] || 0) + 1;
+    });
+    return { start: start === null ? null : new Date(start).toISOString(),
+      end: new Date(now).toISOString(), events_total: rows.length,
+      initial_messages_sent: c.initial_message_sent || 0, replies_received: c.reply_logged || 0,
+      concepts_requested: c.concept_requested || 0, concepts_generated: c.concepts_generated || 0,
+      concepts_copied: c.concepts_copied || 0, concepts_sent: c.concepts_sent || 0,
+      followups_sent: c.followup_sent || 0, followups_copied: c.followup_copied || 0,
+      initial_drafts_copied: c.initial_draft_copied || 0, interested: c.interested || 0,
+      won: c.won || 0, lost: c.lost || 0, no_response: c.no_response || 0,
+      by_type: c, by_campaign: byCamp };
+  }
+  function buildDailyQueueJS(nowMs) {
+    var now = nowMs || Date.now();
+    var sections = { initial_outreach: [], followups_overdue: [], followups_due_today: [],
+      replies_awaiting: [], concepts_ready: [], concept_followups_due: [], snoozed_upcoming: [] };
+    var rank = { overdue: 0, due_today: 1, upcoming: 2 };
+    var reqBy = {};
+    (S.conceptRequests || []).forEach(function (r) {
+      if (r && r.prospect_id) (reqBy[r.prospect_id] = reqBy[r.prospect_id] || []).push(r);
+    });
+    (S.prospects || []).forEach(function (p) {
+      var pid = p.id, events = outreachEventsFor(pid), types = eventTypesOf(events);
+      var status = p.status || 'new';
+      var contacted = !!((types.initial_message_sent && types.initial_message_sent.length) ||
+        (types.concepts_sent && types.concepts_sent.length) ||
+        CONTACTED_STATUSES.indexOf(status) >= 0 || (p.touch_count || 0) > 0 || p.last_touch);
+      var terminal = OUTREACH_TERMINAL.indexOf(status) >= 0 || status === 'interested' ||
+        !!(types.won && types.won.length) || !!(types.lost && types.lost.length) ||
+        !!(types.no_response && types.no_response.length) ||
+        !!(types.interested && types.interested.length) ||
+        !!(types.not_interested && types.not_interested.length) ||
+        !!(types.opt_out && types.opt_out.length) || latestOutcomeNoResponse(events);
+      if (!contacted && !terminal) {
+        sections.initial_outreach.push({ prospect_id: pid, campaign: p.campaign, name: p.name,
+          stage: 'new', next_action: 'send initial outreach', due_at: null, state: 'due_today', channel: null });
+      }
+      if (types.reply_logged && types.reply_logged.length && !terminal &&
+          !(reqBy[pid] || []).length && !conceptRequestPending(S.outbox, pid).length) {
+        var lr = types.reply_logged[types.reply_logged.length - 1];
+        sections.replies_awaiting.push({ prospect_id: pid, campaign: p.campaign, name: p.name,
+          stage: 'replied', next_action: 'process reply / request concepts', due_at: lr.occurred_at,
+          state: 'due_today', channel: lr.channel, outcome: (lr.metadata || {}).outcome || '' });
+      }
+      var ready = (reqBy[pid] || []).filter(function (r) { return r.status === 'ready'; });
+      if (ready.length) {
+        var r = ready[ready.length - 1];
+        sections.concepts_ready.push({ prospect_id: pid, campaign: p.campaign, name: p.name,
+          stage: 'concepts_ready', next_action: 'deliver concepts',
+          due_at: r.contact_date || r.generated_at, state: 'due_today', channel: null, request_id: r.request_id });
+      }
+      var sched = scheduleFor(p, now);
+      sched.items.forEach(function (it) {
+        var item = Object.assign({}, it);
+        item.next_action = { initial_followup: 'follow-up ' + it.step,
+          concept_followup: 'concept follow-up ' + it.step,
+          no_response_due: 'mark no response', concept_decision: 'decision after concepts'
+        }[it.kind] || it.kind;
+        if (it.kind === 'initial_followup' || it.kind === 'concept_followup') {
+          if (it.sequence === 'concept') {
+            if (it.state === 'overdue' || it.state === 'due_today') sections.concept_followups_due.push(item);
+            else sections.snoozed_upcoming.push(item);
+          } else if (it.state === 'overdue') sections.followups_overdue.push(item);
+          else if (it.state === 'due_today') sections.followups_due_today.push(item);
+          else sections.snoozed_upcoming.push(item);
+        } else if (it.state === 'upcoming') sections.snoozed_upcoming.push(item);
+        else if (it.state === 'overdue') sections.followups_overdue.push(item);
+        else sections.followups_due_today.push(item);
+      });
+      var na = parseMs(p.next_action);
+      if (!isNaN(na) && na > now && !terminal &&
+          !sections.snoozed_upcoming.some(function (x) { return x.prospect_id === pid; })) {
+        sections.snoozed_upcoming.push({ prospect_id: pid, campaign: p.campaign, name: p.name,
+          stage: 'snoozed', next_action: 'custom follow-up date', due_at: p.next_action,
+          state: na <= now ? 'overdue' : (localDayKey(na) === localDayKey(now) ? 'due_today' : 'upcoming'),
+          channel: null, kind: 'custom_followup' });
+      }
+    });
+    ['followups_overdue', 'followups_due_today', 'concept_followups_due', 'snoozed_upcoming']
+      .forEach(function (k) {
+        sections[k].sort(function (a, b) {
+          var r = (rank[a.state] || 3) - (rank[b.state] || 3);
+          if (r) return r;
+          return String(a.due_at || '').localeCompare(String(b.due_at || '')) ||
+            String(a.name || '').localeCompare(String(b.name || ''));
+        });
+      });
+    return sections;
+  }
+
+  function timelineForProspect(p) {
+    var events = outreachEventsFor(p.id);
+    var mirrored = {};
+    events.forEach(function (e) {
+      var lid = (e.metadata || {}).legacy_activity_id;
+      if (lid !== undefined && lid !== null) mirrored[String(lid)] = 1;
+    });
+    var out = events.map(function (e) {
+      var meta = e.metadata || {};
+      var detail = [];
+      if (e.channel) detail.push('channel: ' + e.channel);
+      if (meta.sequence && meta.step) detail.push('follow-up ' + meta.sequence + ' step ' + meta.step);
+      if (meta.due_date) detail.push('due ' + meta.due_date);
+      if (e.notes) detail.push(e.notes);
+      return { id: e.event_uuid, type: e.event_type,
+        label: OUTREACH_LABELS[e.event_type] || String(e.event_type).replace(/_/g, ' '),
+        occurred_at: e.occurred_at, channel: e.channel, notes: e.notes,
+        detail: detail.join(' · ') };
+    });
+    (S.activity || []).filter(function (a) {
+      return a && a.prospect_id === p.id && !mirrored[String(a.id)];
+    }).forEach(function (a) {
+      var lab = { note: 'Note added', approved: 'Draft approved', correction: 'Correction',
+        followup_scheduled: 'Follow-up scheduled', call_outcome: 'Call outcome' }[a.kind] ||
+        String(a.kind || '').replace(/_/g, ' ');
+      var detail = [];
+      if (a.channel_kind) detail.push('channel: ' + a.channel_kind);
+      if (a.outcome) detail.push(a.outcome);
+      if (a.notes) detail.push(a.notes);
+      out.push({ id: 'activity-' + a.id, type: a.kind, label: lab,
+        occurred_at: a.occurred_at, channel: a.channel_kind, notes: a.notes,
+        detail: detail.join(' · ') });
+    });
+    out.sort(function (a, b) {
+      var am = parseMs(a.occurred_at), bm = parseMs(b.occurred_at);
+      if (isNaN(am) || isNaN(bm)) return String(a.occurred_at || '').localeCompare(String(b.occurred_at || ''));
+      return am - bm;
+    });
+    return out;
+  }
+
+  function appendLocalOutreachEvent(outboxUuid, uid, evType, p, fields) {
+    fields = fields || {};
+    var now = fields.occurred_at || new Date().toISOString();
+    var row = {
+      event_uuid: uid, prospect_id: p.id, campaign: p.campaign, event_type: evType,
+      occurred_at: now, recorded_at: new Date().toISOString(), channel: fields.channel || null,
+      draft_ref: fields.draft_ref || null, request_id: fields.request_id || null,
+      sequence_no: fields.sequence_no === undefined ? null : fields.sequence_no,
+      origin: 'mobile', device_id: (S.meta.cred && S.meta.cred.device_id) || null,
+      notes: fields.notes || null, metadata: fields.metadata || {},
+      _local: true, _outbox_uuid: outboxUuid
+    };
+    S.outreachEvents = (S.outreachEvents || []).filter(function (e) { return e.event_uuid !== uid; });
+    S.outreachEvents.push(row);
+    return D.put('outreach_events', row).then(function () { return row; });
+  }
+  async function queueOutreachEvent(type, p, payload, localEvents) {
+    var ev = D.makeEvent(type, p.id, payload, Number(S.meta.cursor || 0));
+    ev.attempts = 0; ev.last_error = null;
+    S.outbox.push(ev);
+    await D.put('outbox', ev);
+    for (var i = 0; i < (localEvents || []).length; i++) {
+      var le = localEvents[i];
+      var uid = le.uid || (le.suffix ? ev.event_uuid + le.suffix : ev.event_uuid);
+      await appendLocalOutreachEvent(ev.event_uuid, uid, le.type, p, le.fields || {});
+    }
+    return ev;
+  }
+  function localFollowupRowSync(p, sequence, step) {
+    var fid = followupIdFor(p.id, sequence, step);
+    var existing = (S.followups || []).filter(function (f) { return f && f.followup_id === fid; })[0];
+    if (existing && existing.draft_text) return { row: existing, created: false };
+    var now = new Date().toISOString();
+    var row = existing || { followup_id: fid, prospect_id: p.id, campaign: p.campaign,
+      sequence: sequence, step: Number(step), channel: preferredChannelFor(p),
+      draft_text: '', status: 'pending', due_at: null, generated_at: null, copied_at: null,
+      sent_at: null, origin: 'mobile', device_id: (S.meta.cred && S.meta.cred.device_id) || null,
+      notes: null, updated_at: now, _local: true };
+    row.draft_text = deterministicDraft(p, sequence, step);
+    row.channel = row.channel || preferredChannelFor(p);
+    row.status = 'draft_ready';
+    row.generated_at = row.generated_at || now;
+    row.updated_at = now;
+    row._local = true;
+    S.followups = (S.followups || []).filter(function (f) { return f.followup_id !== fid; });
+    S.followups.push(row);
+    return { row: row, created: !existing || !existing.draft_text };
+  }
+
+  /* ---------- v15 phone actions ---------- */
+  async function copyInitialDraft(draft) {
+    if (!draft || !S.current) return;
+    var p = S.current;
+    var channel = draft.kind === 'email' ? 'email' : 'instagram';
+    copyTextOut(draft.body, 'draft copied');
+    await queueOutreachEvent('initial_draft_copied', p, {
+      draft_id: String(draft.id), channel: channel, occurred_at: new Date().toISOString()
+    }, [{ type: 'initial_draft_copied', fields: {
+      channel: channel, draft_ref: 'draft:' + draft.id, notes: '',
+      metadata: { kind: draft.kind }
+    } }]);
+    renderAll();
+    if (S.session && !STATIC) syncNow(true);
+  }
+  async function copyConceptSummaryEvent(p, requestId, text, idx, field, okMsg) {
+    if (!text) { toast('nothing to copy', true); return; }
+    copyTextOut(text, okMsg || 'summary copied');
+    if (!requestId) return;
+    await queueOutreachEvent('concepts_copied', p, {
+      request_id: requestId, concept_index: idx, field: field || 'summary',
+      channel: 'instagram', occurred_at: new Date().toISOString()
+    }, [{ type: 'concepts_copied', fields: {
+      request_id: requestId, channel: 'instagram',
+      notes: field === 'followup' ? 'concept follow-up copied' : 'concept summary copied',
+      metadata: { concept_index: idx === undefined ? null : idx, field: field || 'summary' }
+    } }]);
+    renderAll();
+    if (S.session && !STATIC) syncNow(true);
+  }
+  async function copyFollowupFor(p, sequence, step) {
+    if (!p) return;
+    step = Number(step);
+    var made = localFollowupRowSync(p, sequence, step);
+    var row = made.row;
+    copyTextOut(row.draft_text, sequence === 'concept' ? 'concept follow-up 1 copied' : 'follow-up copied');
+    await D.put('followups', row);
+    var logs = [];
+    var hasGen = (S.outreachEvents || []).some(function (e) {
+      return e.prospect_id === p.id && e.event_type === 'followup_draft_generated' &&
+        e.draft_ref === row.followup_id;
+    });
+    if (made.created || !hasGen) {
+      logs.push({ suffix: ':gen', type: 'followup_draft_generated', fields: {
+        channel: row.channel, draft_ref: row.followup_id, sequence_no: step,
+        occurred_at: row.generated_at, metadata: { sequence: sequence, step: step }
+      } });
+    }
+    logs.push({ type: 'followup_copied', fields: {
+      channel: row.channel, draft_ref: row.followup_id, sequence_no: step,
+      occurred_at: new Date().toISOString(), metadata: { sequence: sequence, step: step }
+    } });
+    row.copied_at = new Date().toISOString();
+    row.updated_at = row.copied_at;
+    await D.put('followups', row);
+    await queueOutreachEvent('followup_draft_copied', p, {
+      sequence: sequence, step: step, draft_text: row.draft_text, channel: row.channel,
+      occurred_at: new Date().toISOString()
+    }, logs);
+    renderAll();
+    if (S.session && !STATIC) syncNow(true);
+  }
+  async function markFollowupSent(p, sequence, step) {
+    if (!p) return;
+    step = Number(step);
+    var fid = followupIdFor(p.id, sequence, step);
+    var row = followupRowFor(p.id, sequence, step);
+    var now = new Date().toISOString();
+    if (row && row.status === 'sent') { toast('already marked sent'); return; }
+    if (row) { row.status = 'sent'; row.sent_at = now; row.updated_at = now; row._local = true;
+      await D.put('followups', row); }
+    p.touch_count = (Number(p.touch_count) || 0) + 1;
+    p.last_touch = now; p._optimistic = true;
+    await D.put('prospects', p);
+    await queueOutreachEvent('followup_sent', p, {
+      sequence: sequence, step: step, channel: (row && row.channel) || preferredChannelFor(p),
+      occurred_at: now
+    }, [{ type: 'followup_sent', fields: {
+      channel: (row && row.channel) || preferredChannelFor(p), draft_ref: fid, sequence_no: step,
+      occurred_at: now, metadata: { sequence: sequence, step: step }
+    } }]);
+    toast('follow-up marked sent');
+    renderAll();
+    if (S.session && !STATIC) syncNow(true);
+  }
+  async function skipFollowupFor(p, sequence, step) {
+    if (!p) return;
+    step = Number(step);
+    var fid = followupIdFor(p.id, sequence, step);
+    var row = followupRowFor(p.id, sequence, step);
+    var now = new Date().toISOString();
+    if (row && row.status === 'skipped') { toast('already skipped'); return; }
+    if (row) { row.status = 'skipped'; row.updated_at = now; row._local = true; await D.put('followups', row); }
+    await queueOutreachEvent('followup_skipped', p, {
+      sequence: sequence, step: step, occurred_at: now
+    }, [{ type: 'followup_skipped', fields: { draft_ref: fid, sequence_no: step,
+      occurred_at: now, metadata: { sequence: sequence, step: step } } }]);
+    toast('follow-up skipped');
+    renderAll();
+    if (S.session && !STATIC) syncNow(true);
+  }
+  async function snoozeProspect(p, dateIso, sequence, step) {
+    if (!p || !dateIso) return;
+    var now = new Date().toISOString();
+    p.next_action = dateIso; p._optimistic = true;
+    await D.put('prospects', p);
+    await queueOutreachEvent('snooze', p, {
+      date: dateIso, notes: 'snoozed on phone', sequence: sequence || undefined, step: step || undefined,
+      channel: preferredChannelFor(p)
+    }, [{ type: 'snoozed', fields: { channel: preferredChannelFor(p), occurred_at: now,
+      metadata: { due_date: dateIso, sequence: sequence || null, step: step || null } } }]);
+    toast('snoozed until ' + String(dateIso).slice(0, 10));
+    renderAll();
+    if (S.session && !STATIC) syncNow(true);
+  }
+  async function markNoResponseFor(p) {
+    if (!p) return;
+    var now = new Date().toISOString();
+    p.next_action = null; p._optimistic = true;
+    await D.put('prospects', p);
+    await queueOutreachEvent('no_response', p, { occurred_at: now, notes: 'marked no response' },
+      [{ type: 'no_response', fields: { occurred_at: now, notes: 'marked no response',
+        metadata: { cancels_followups: true } } }]);
+    toast('marked no response');
+    renderAll();
+    if (S.session && !STATIC) syncNow(true);
+  }
+  async function changeStageFor(p, target, notes) {
+    if (!p || ['interested', 'won', 'lost', 'no_response'].indexOf(target) < 0) return;
+    var now = new Date().toISOString();
+    var from = p.status || 'new';
+    if (target === 'interested' || target === 'won' || target === 'lost') {
+      p.status = target; p._optimistic = true; await D.put('prospects', p);
+    } else {
+      p.next_action = null; p._optimistic = true; await D.put('prospects', p);
+    }
+    var logs = [];
+    if (target === 'no_response') {
+      logs.push({ type: 'no_response', fields: { occurred_at: now, notes: notes || '',
+        metadata: { cancels_followups: true } } });
+    } else {
+      logs.push({ type: target, fields: { channel: preferredChannelFor(p), occurred_at: now,
+        notes: notes || '', metadata: { status: target } } });
+    }
+    logs.push({ suffix: ':stage_changed', type: 'stage_changed', fields: {
+      channel: preferredChannelFor(p), occurred_at: now, notes: notes || '',
+      metadata: { from: from, to: target, action: 'fast_forward' }
+    } });
+    await queueOutreachEvent('stage_change', p, {
+      status: target, notes: notes || '', occurred_at: now, channel: preferredChannelFor(p)
+    }, logs);
+    toast('stage set to ' + target.replace(/_/g, ' '));
+    renderAll();
+    if (S.session && !STATIC) syncNow(true);
+  }
+  async function logFeedbackFor(p, requestId, notes) {
+    if (!p) return;
+    var now = new Date().toISOString();
+    await queueOutreachEvent('concept_feedback', p, {
+      request_id: requestId || undefined, notes: notes, outcome: 'feedback',
+      channel: preferredChannelFor(p), occurred_at: now
+    }, [{ type: 'concept_feedback', fields: {
+      request_id: requestId || null, channel: preferredChannelFor(p), occurred_at: now,
+      notes: notes, metadata: { outcome: 'feedback' }
+    } }]);
+    toast('feedback logged');
+    renderAll();
+    if (S.session && !STATIC) syncNow(true);
+  }
+
+  /* ---------- v15 renders: funnel, daily queue, timeline ---------- */
+  function renderFunnel() {
+    var root = document.getElementById('funnel-view');
+    if (!root) return;
+    var now = Date.now();
+    var data = buildFunnelData(now);
+    var periods = [['today', 'Today'], ['7d', '7 days'], ['30d', '30 days'], ['all', 'All time']];
+    var perName = S.funnelPeriod || 'all';
+    var per = data.periods[perName] || {};
+    function pctText(v) { return (v === null || v === undefined) ? '—' : v + '%'; }
+    var html = '<div class="funnel-periods">' + periods.map(function (x) {
+      return '<button class="btn' + (perName === x[0] ? ' primary' : '') +
+        '" data-act="funnel-period" data-period="' + x[0] + '">' + x[1] + '</button>';
+    }).join('') + '</div>' +
+      '<p class="muted small">Stage totals are unique prospects (all time). Period only changes activity counts.</p>';
+    ['apparel', 'ulwe'].forEach(function (camp) {
+      var f = data.funnels[camp];
+      var max = Math.max.apply(null, f.stages.map(function (s) { return s.count; }).concat([1]));
+      html += '<div class="card funnel-card funnel-' + camp + '"><h3>' + esc(f.label) + '</h3>' +
+        f.stages.map(function (s, i) {
+          var conv = i === 0 ? '' : '<span class="funnel-conv">' + esc(pctText(f.conversions[s.key])) + '</span>';
+          return '<button class="funnel-row" data-act="funnel-stage" data-camp="' + camp +
+            '" data-stage="' + esc(s.key) + '"><span class="fl">' + esc(s.label) + '</span>' +
+            '<span class="fbar"><i style="width:' + Math.round(s.count / max * 100) + '%"></i></span>' +
+            '<span class="fn">' + s.count + '</span>' + conv + '</button>';
+        }).join('') +
+        '<div class="meta2 muted">Overall conversion ' + esc(pctText(f.overall_conversion_pct)) +
+        ' to won · Lost ' + f.outcomes.lost + ' · No response ' + f.outcomes.no_response + '</div></div>';
+    });
+    var m = data.metrics || {};
+    var metricRows = [
+      ['Total prospects', m.total_prospects], ['Contacted unique', m.contacted_unique],
+      ['Initial messages sent', m.initial_messages_sent], ['Replies received', m.replies_received],
+      ['Reply rate', pctText(m.reply_rate_pct)], ['Concepts requested', m.concepts_requested],
+      ['Concepts generated', m.concepts_generated], ['Concepts actually sent', m.concepts_sent],
+      ['Interested', m.interested], ['Won', m.won], ['Lost', m.lost],
+      ['No response', m.no_response], ['Follow-ups sent', m.followups_sent],
+      ['Follow-ups overdue', m.followups_overdue], ['Follow-ups due today', m.followups_due_today]
+    ];
+    html += '<div class="card"><h3>Metrics</h3><div class="metric-grid">' +
+      metricRows.map(function (x) {
+        return '<div class="metric"><b>' + esc(String(x[1] === null || x[1] === undefined ? 0 : x[1])) +
+          '</b><span>' + esc(x[0]) + '</span></div>';
+      }).join('') + '</div></div>';
+    html += '<div class="card"><h3>Activity · ' + esc(perName === 'all' ? 'all time' : perName) +
+      '</h3><div class="metric-grid">' +
+      [['Events', per.events_total], ['Initial sent', per.initial_messages_sent],
+       ['Replies', per.replies_received], ['Concepts requested', per.concepts_requested],
+       ['Concepts generated', per.concepts_generated], ['Concepts sent', per.concepts_sent],
+       ['Follow-ups sent', per.followups_sent], ['Drafts copied', per.initial_drafts_copied],
+       ['Concepts copied', per.concepts_copied], ['Won', per.won], ['Lost', per.lost],
+       ['No response', per.no_response]
+      ].map(function (x) {
+        return '<div class="metric"><b>' + esc(String(x[1] === null || x[1] === undefined ? 0 : x[1])) +
+          '</b><span>' + esc(x[0]) + '</span></div>';
+      }).join('') + '</div></div>';
+    root.innerHTML = html;
+  }
+  function openFunnelStage(campaign, stage) {
+    if (!FUNNEL_CAMPAIGNS[campaign]) return;
+    S.campaign = campaign; S.q = ''; S.stageFilter = stage;
+    var qel = $('#q'); if (qel) qel.value = '';
+    var sel = $('#f-status'); if (sel) sel.value = '';
+    show('list');
+  }
+  function funnelMatchesStage(p, stage) {
+    var pass = buildFunnelData(Date.now())._stagePass || {};
+    return !!(pass[p.campaign] && pass[p.campaign][stage] && pass[p.campaign][stage][p.id]);
+  }
+  function renderTimelineCard(p) {
+    var rows = timelineForProspect(p);
+    if (!rows.length) return '<div class="card"><h3>Activity timeline</h3><p class="muted small">no recorded actions yet</p></div>';
+    return '<div class="card"><h3>Activity timeline</h3><div class="timeline">' +
+      rows.map(function (x) {
+        return '<div class="tl-item"><div class="tl-dot"></div><div><strong>' + esc(x.label) +
+          '</strong><div class="meta2 muted">' + fmt(x.occurred_at) +
+          (x.detail ? ' · ' + esc(x.detail) : '') + '</div></div></div>';
+      }).join('') + '</div></div>';
+  }
+  function renderDailyQueue() {
+    var root = document.getElementById('queue-sections');
+    if (!root) return;
+    var q = buildDailyQueueJS(Date.now());
+    function cardHead(it, title) {
+      return '<div class="q-card"><div class="q-head"><strong>' + esc(it.name || it.prospect_id) +
+        '</strong><span class="badge">' + esc(it.campaign || '') + '</span></div>' +
+        '<div class="meta2 muted">' + esc(title || it.stage || '') +
+        (it.due_at ? ' · due ' + fmt(it.due_at) : '') +
+        (it.channel ? ' · ' + esc(it.channel) : '') + '</div>' +
+        '<div class="actions">';
+    }
+    function cardFoot() { return '</div></div>'; }
+    function openBtn(pid) {
+      return '<button class="btn" data-act="today-open-prospect" data-id="' + esc(pid) + '">Open</button>';
+    }
+    function followupCards(items, title) {
+      return items.slice(0, 6).map(function (it) {
+        var btns = openBtn(it.prospect_id);
+        if (it.kind === 'initial_followup' || it.kind === 'concept_followup') {
+          btns += '<button class="btn primary" data-act="q-copy-followup" data-id="' + esc(it.prospect_id) +
+            '" data-seq="' + esc(it.sequence) + '" data-step="' + esc(it.step) + '">Copy follow-up ' + esc(it.step) + '</button>' +
+            '<button class="btn" data-act="q-mark-followup-sent" data-id="' + esc(it.prospect_id) +
+            '" data-seq="' + esc(it.sequence) + '" data-step="' + esc(it.step) + '">Mark sent</button>' +
+            '<button class="btn" data-act="q-skip-followup" data-id="' + esc(it.prospect_id) +
+            '" data-seq="' + esc(it.sequence) + '" data-step="' + esc(it.step) + '">Skip</button>';
+        } else if (it.kind === 'no_response_due') {
+          btns += '<button class="btn bad" data-act="q-no-response" data-id="' + esc(it.prospect_id) + '">Mark no response</button>';
+        } else if (it.kind === 'concept_decision') {
+          btns += '<button class="btn ok" data-act="q-stage" data-id="' + esc(it.prospect_id) + '" data-target="won">Mark won</button>' +
+            '<button class="btn bad" data-act="q-stage" data-id="' + esc(it.prospect_id) + '" data-target="lost">Mark lost</button>';
+        }
+        btns += '<button class="btn" data-act="q-snooze" data-id="' + esc(it.prospect_id) +
+          '" data-seq="' + esc(it.sequence || '') + '" data-step="' + esc(it.step || '') + '">Snooze</button>';
+        return cardHead(it, it.next_action || title) + btns + cardFoot();
+      }).join('') + (items.length > 6 ? '<p class="muted small">+' + (items.length - 6) + ' more</p>' : '');
+    }
+    var html = '';
+    var sections = [
+      ['initial_outreach', 'Initial outreach to send', q.initial_outreach.length,
+        q.initial_outreach.slice(0, 6).map(function (it) {
+          var btns = openBtn(it.prospect_id);
+          var drafts = (S.drafts || []).filter(function (d) { return d.prospect_id === it.prospect_id; });
+          drafts.forEach(function (d) {
+            var label = d.kind === 'email' ? 'Copy email draft' : 'Copy IG draft';
+            btns += '<button class="btn" data-act="q-copy-initial" data-id="' + esc(it.prospect_id) +
+              '" data-draft="' + esc(d.id) + '">' + label + '</button>';
+          });
+          btns += '<button class="btn primary" data-act="q-mark-contacted" data-id="' + esc(it.prospect_id) + '">Mark contacted</button>';
+          return cardHead(it, 'send initial outreach') + btns + cardFoot();
+        }).join('') + (q.initial_outreach.length > 6 ? '<p class="muted small">+' + (q.initial_outreach.length - 6) + ' more</p>' : '')],
+      ['followups_overdue', 'Follow-ups overdue', q.followups_overdue.length,
+        followupCards(q.followups_overdue, 'follow-ups overdue')],
+      ['followups_due_today', 'Follow-ups due today', q.followups_due_today.length,
+        followupCards(q.followups_due_today, 'follow-ups due today')],
+      ['replies_awaiting', 'Replies awaiting processing', q.replies_awaiting.length,
+        q.replies_awaiting.slice(0, 6).map(function (it) {
+          var btns = openBtn(it.prospect_id) +
+            '<button class="btn primary" data-act="q-request-concepts" data-id="' + esc(it.prospect_id) + '">Request concepts</button>' +
+            '<button class="btn" data-act="q-stage" data-id="' + esc(it.prospect_id) + '" data-target="interested">Mark interested</button>' +
+            '<button class="btn" data-act="q-note" data-id="' + esc(it.prospect_id) + '">Add note</button>';
+          return cardHead(it, 'process reply') + btns + cardFoot();
+        }).join('')],
+      ['concepts_ready', 'Concepts ready to deliver', q.concepts_ready.length,
+        q.concepts_ready.length ? '<div class="q-card q-integrated"><div class="meta2 muted">' +
+          q.concepts_ready.length + ' concepts ready · ' +
+          q.concepts_ready.slice(0, 8).map(function (it) { return esc(it.name); }).join(', ') +
+          '. Full action cards are in the urgent section above.</div><div class="actions">' +
+          '<button class="btn" data-act="scroll-urgent">Go to urgent concepts</button></div></div>' : ''],
+      ['concept_followups_due', 'Concept follow-ups due', q.concept_followups_due.length,
+        followupCards(q.concept_followups_due, 'concept follow-ups due')],
+      ['snoozed_upcoming', 'Snoozed / upcoming actions', q.snoozed_upcoming.length,
+        followupCards(q.snoozed_upcoming, 'upcoming actions')]
+    ];
+    sections.forEach(function (sec) {
+      html += '<div class="q-section" data-qsection="' + sec[0] + '"><h3>' + esc(sec[1]) +
+        ' <span class="q-count">' + sec[2] + '</span></h3>' +
+        (sec[2] ? sec[3] : '<p class="muted small">none</p>') + '</div>';
+    });
+    root.innerHTML = html;
+  }
+
   function renderStatus() {
     var pending = S.outbox.filter(function (e) { return e.state !== 'done'; }).length;
     $('#pending-chip').textContent = pending + ' pending';
@@ -1431,6 +2448,7 @@
   function renderAll() {
     renderStatus();
     renderToday(); renderCampaigns(); renderList(); renderProspect(); renderActivity();
+    if (S.view === 'funnel') renderFunnel();
     renderSyncPanel();
   }
 
@@ -1582,7 +2600,20 @@
         return r && r.request_id === requestId ? updated : r;
       });
       S.outbox.push(ev);
-      toast((status === 'contacted' ? 'marked contacted' : 'marked completed') +
+      var pp = prospectById(rec.prospect_id) || S.current ||
+        { id: rec.prospect_id, campaign: 'apparel', status: 'new', name: rec.prospect_id };
+      if (status === 'contacted') {
+        await appendLocalOutreachEvent(ev.event_uuid, ev.event_uuid, 'concepts_sent', pp, {
+          request_id: requestId, channel: preferredChannelFor(pp), occurred_at: now,
+          notes: 'concepts marked sent on phone', metadata: { source: 'concept_status' }
+        });
+      } else {
+        await appendLocalOutreachEvent(ev.event_uuid, ev.event_uuid, 'concept_completed', pp, {
+          request_id: requestId, occurred_at: now, notes: 'concept request marked completed',
+          metadata: { source: 'concept_status' }
+        });
+      }
+      toast((status === 'contacted' ? 'marked concepts sent' : 'marked completed') +
             ' · will sync to PC');
       renderAll();
       if (S.session && !STATIC) syncNow(true);
@@ -1595,6 +2626,7 @@
   function renderToday() {
     renderOverview();
     renderTodayConcepts();
+    renderDailyQueue();
     var due = S.prospects.filter(function (p) { return p.next_action && isOverdue(p.next_action); })
       .sort(function (a, b) { return String(a.next_action).localeCompare(String(b.next_action)); })
       .slice(0, 8);
@@ -1638,15 +2670,32 @@
   function renderList() {
     if (S.view !== 'list' || !S.campaign) return;
     fillStatusOptions(false);
+    var pass = S.stageFilter ? (buildFunnelData(Date.now())._stagePass || {}) : null;
     var rows = S.prospects.filter(function (p) {
-      return p.campaign === S.campaign && D.matches(p, S.q) &&
+      var stageOk = true;
+      if (S.stageFilter) {
+        stageOk = !!(pass[S.campaign] && pass[S.campaign][S.stageFilter] &&
+                     pass[S.campaign][S.stageFilter][p.id]);
+      }
+      return p.campaign === S.campaign && D.matches(p, S.q) && stageOk &&
         (!$('#f-status').value || p.status === $('#f-status').value);
     }).slice(0, 400);
+    var note = $('#list-note');
+    if (note) {
+      if (S.stageFilter) {
+        note.hidden = false;
+        note.innerHTML = 'filtered stage: ' + esc(String(S.stageFilter).replace(/_/g, ' ')) +
+          ' <button class="btn" data-act="clear-stage-filter">clear</button>';
+      } else {
+        note.hidden = true; note.innerHTML = '';
+      }
+    }
     $('#rows').innerHTML = rows.map(function (p) {
       return '<button class="row" data-open="' + esc(p.id) + '">' +
         '<span><span class="nm">' + esc(p.name) + '</span>' +
         '<div class="meta">' + esc(p.country || p.region || '') +
-        (p.fit != null ? ' · fit ' + p.fit : '') + '</div></span>' +
+        (p.fit != null ? ' · fit ' + p.fit : '') +
+        ' · ' + esc(STAGE_LABELS[outreachStageOf(p)] || 'new') + '</div></span>' +
         '<span class="badge ' + statusOf(p) + '">' + esc(p.status) + '</span>' +
         (p._optimistic ? '<span class="badge" title="waiting for PC">waiting</span>' : '') + '</button>';
     }).join('') || '<p class="muted small">no matches</p>';
@@ -1686,12 +2735,15 @@
         (d.approval_state ? ' · <b>' + esc(d.approval_state) + '</b>' : '') + '</span>' +
         '<span class="pill">read only</span></header>' +
         '<pre>' + esc(d.body) + '</pre>' +
-        '<footer><button class="btn" data-copy="' + esc(d.body) + '">copy draft</button>' + mail + '</footer></div>';
+        '<footer><button class="btn" data-act="copy-initial-draft" data-draft-id="' +
+        esc(d.id) + '" data-copy="' + esc(d.body) + '">copy draft</button>' + mail + '</footer></div>';
     }).join('');
 
+    var stage = outreachStageOf(p);
     var status = '<div class="card"><h3>' + esc(p.name) + '</h3>' +
       '<div class="meta2 muted">' + esc(p.campaign) + (p.country ? ' · ' + esc(p.country) : '') +
       (p.fit != null ? ' · fit ' + esc(p.fit) : '') + '</div>' +
+      '<div class="kv"><span class="k">stage</span><span>' + esc(STAGE_LABELS[stage] || stage) + '</span></div>' +
       '<div class="kv"><span class="k">status</span><span>' + esc(p.status) +
         (p._optimistic ? ' · waiting for PC' : '') + '</span></div>' +
       '<div class="kv"><span class="k">follow up</span><span>' + fmt(p.next_action) + '</span></div>' +
@@ -1701,6 +2753,63 @@
 
     var conceptPending = conceptRequestPending(S.outbox, p.id);
     var conceptHtml = renderConceptRequestCard(p);
+
+    var nextButtons = '';
+    function addBtn(act, label, extra, cls) {
+      return '<button class="btn' + (cls ? ' ' + cls : '') + '" data-act="' + act + '"' +
+        (extra || '') + '>' + label + '</button>';
+    }
+    var emailDraft = drafts.filter(function (d) { return d.kind === 'email'; })[0];
+    var igDraft = drafts.filter(function (d) { return d.kind !== 'email'; })[0];
+    if (stage === 'new') {
+      if (igDraft) nextButtons += addBtn('copy-initial-draft', 'Copy initial Instagram draft',
+        ' data-draft-id="' + esc(igDraft.id) + '" data-copy="' + esc(igDraft.body) + '"', 'primary');
+      if (emailDraft) nextButtons += addBtn('copy-initial-draft', 'Copy email draft',
+        ' data-draft-id="' + esc(emailDraft.id) + '" data-copy="' + esc(emailDraft.body) + '"', 'primary');
+      nextButtons += addBtn('contacted', 'Mark contacted', '', 'ok');
+    } else if (stage === 'contacted') {
+      nextButtons += addBtn('reply', 'Log reply') +
+        addBtn('copy-followup', 'Copy follow-up 1', ' data-seq="initial" data-step="1"') +
+        addBtn('copy-followup', 'Copy follow-up 2', ' data-seq="initial" data-step="2"') +
+        addBtn('snooze', 'Snooze') +
+        addBtn('mark-no-response', 'Mark no response', '', 'bad');
+    } else if (stage === 'replied') {
+      nextButtons += addBtn('concept-request', 'Request concepts', '', 'primary') +
+        addBtn('interest', 'Mark interested') + addBtn('note', 'Add note');
+    } else if (stage === 'concepts_ready' || stage === 'concepts_pending') {
+      nextButtons += addBtn('snooze', 'Snooze');
+    } else if (stage === 'concepts_sent') {
+      nextButtons += addBtn('copy-followup', 'Copy concept follow-up 1',
+          ' data-seq="concept" data-step="1"', 'primary') +
+        addBtn('copy-followup', 'Copy concept follow-up 2',
+          ' data-seq="concept" data-step="2"', 'primary') +
+        addBtn('log-feedback', 'Log feedback') + addBtn('snooze', 'Snooze') +
+        addBtn('stage-quick', 'Mark won', ' data-target="won"', 'ok') +
+        addBtn('stage-quick', 'Mark lost', ' data-target="lost"', 'bad');
+    } else if (stage === 'interested') {
+      nextButtons += addBtn('stage-quick', 'Mark won', ' data-target="won"', 'ok') +
+        addBtn('stage-quick', 'Mark lost', ' data-target="lost"', 'bad') +
+        addBtn('note', 'Add note');
+    } else if (stage === 'no_response') {
+      nextButtons += addBtn('stage-quick', 'Mark interested', ' data-target="interested"') +
+        addBtn('stage-quick', 'Mark lost', ' data-target="lost"', 'bad');
+    }
+    var nextSchedule = scheduleFor(p, Date.now()).items.filter(function (it) {
+      return it.kind === 'initial_followup' || it.kind === 'concept_followup';
+    })[0];
+    var skipBtn = nextSchedule ? addBtn('skip-upcoming', 'Skip next follow-up',
+      ' data-seq="' + esc(nextSchedule.sequence) + '" data-step="' + esc(nextSchedule.step) + '"') : '';
+    var stageControls = '<div class="stage-controls">' +
+      '<select id="stage-select"><option value="">change stage…</option>' +
+      '<option value="interested">Interested</option><option value="won">Won</option>' +
+      '<option value="lost">Lost</option><option value="no_response">No response</option></select>' +
+      '<input id="stage-date" type="date" aria-label="custom next action date">' +
+      '<button class="btn" data-act="apply-stage">Apply stage</button>' +
+      '<button class="btn" data-act="custom-date">Set next action date</button>' + skipBtn +
+      '</div>';
+    var actionPanel = '<div class="card"><h3>Next actions</h3>' +
+      '<div class="actions">' + (nextButtons || '<span class="muted small">no pending actions</span>') +
+      '</div>' + stageControls + '</div>';
 
     var actionButtons =
       '<div class="card"><h3>Record</h3><div class="actions">' +
@@ -1720,7 +2829,8 @@
         (a.notes ? ' · ' + esc(a.notes) : '') + '</span></div>';
     }).join('') || '<p class="muted small">no history</p>';
 
-    $('#prospect-detail').innerHTML = status + conceptHtml + draftHtml + actionButtons +
+    $('#prospect-detail').innerHTML = status + conceptHtml + actionPanel + draftHtml + actionButtons +
+      renderTimelineCard(p) +
       '<div class="card"><h3>History</h3>' + hist + '</div>';
   }
 
@@ -1910,7 +3020,7 @@
   /* ---------- navigation ---------- */
   function show(view) {
     S.view = view;
-    ['today', 'campaigns', 'list', 'prospect', 'activity', 'sync'].forEach(function (v) {
+    ['today', 'campaigns', 'list', 'prospect', 'activity', 'sync', 'funnel'].forEach(function (v) {
       var el = document.getElementById('view-' + v);
       if (el) el.hidden = (v !== view);
     });
@@ -1927,7 +3037,9 @@
     if (t.dataset && t.dataset.ovCamp) {
       openCampaignStatus(t.dataset.ovCamp, t.dataset.ovStatus); return;
     }
-    if (t.dataset && t.dataset.camp) { S.campaign = t.dataset.camp; S.q = ''; show('list'); return; }
+    if (t.dataset && t.dataset.camp && !t.dataset.act) {
+      S.campaign = t.dataset.camp; S.q = ''; S.stageFilter = null; show('list'); return;
+    }
     if (t.id === 'back-to-campaigns') { show('campaigns'); return; }
     if (t.id === 'back-to-list') { show('list'); return; }
     if (t.id === 'sync-btn') { if (STATIC) oneTapSync(); else syncNow(); return; }
@@ -1978,6 +3090,13 @@
       S.current = S.prospects.filter(function (p) { return p.id === t.dataset.open; })[0];
       show('prospect'); return;
     }
+    if (t.dataset && t.dataset.act === 'copy-initial-draft') {
+      if (!S.current) S.current = S.prospects.filter(function (p) { return p.id === t.dataset.id; })[0];
+      var pdraft = (S.drafts || []).filter(function (d) {
+        return d && String(d.id) === String(t.dataset.draftId);
+      })[0];
+      return copyInitialDraft(pdraft);
+    }
     if (t.dataset && t.dataset.copy) {
       var txt = t.dataset.copy;
       if (navigator.clipboard) navigator.clipboard.writeText(txt).then(function () { toast('copied'); });
@@ -1987,13 +3106,15 @@
     if (t.dataset && t.dataset.act === 'concept-copy-summary') {
       var cds = S.current ? conceptDisplayFor(S.current.id) : null;
       var sidx = Number(t.dataset.idx || 0);
-      copyTextOut(cds && cds.summaries ? cds.summaries[sidx] : '', 'summary copied');
-      return;
+      var reqIdS = cds && cds.record ? cds.record.request_id : null;
+      return copyConceptSummaryEvent(S.current, reqIdS,
+        cds && cds.summaries ? cds.summaries[sidx] : '', sidx, 'summary', 'summary copied');
     }
     if (t.dataset && t.dataset.act === 'concept-copy-followup') {
       var cdf = S.current ? conceptDisplayFor(S.current.id) : null;
-      copyTextOut(cdf && cdf.followup ? cdf.followup : '', 'follow-up copied');
-      return;
+      var reqIdF = cdf && cdf.record ? cdf.record.request_id : null;
+      return copyConceptSummaryEvent(S.current, reqIdF,
+        cdf && cdf.followup ? cdf.followup : '', null, 'followup', 'follow-up copied');
     }
     if (t.dataset && t.dataset.act) { doAction(t.dataset.act, t); return; }
   });
@@ -2003,35 +3124,139 @@
     if (e.target.id === 'q-activity') { renderActivity(); }
   });
   document.addEventListener('change', function (e) {
-    if (e.target.id === 'f-status') { renderList(); }
+    if (e.target.id === 'f-status') { S.stageFilter = null; renderList(); }
   });
 
   function doAction(act, el) {
+    var dset = (el && el.dataset) || {};
     if (act === 'today-view-concepts' || act === 'today-open-prospect') {
-      return openProspectConcept(el && el.dataset ? el.dataset.id : null);
+      return openProspectConcept(dset.id);
     }
-    if (act === 'today-copy-summary') {
-      var rid = el && el.dataset ? el.dataset.id : null;
-      var idx = Number(el && el.dataset ? el.dataset.idx : 0);
+    if (act === 'today-copy-summary' || act === 'today-copy-followup') {
+      var rid = dset.id;
+      var idx = act === 'today-copy-summary' ? Number(dset.idx || 0) : null;
+      var field = act === 'today-copy-summary' ? 'summary' : 'followup';
       var rec = (S.conceptRequests || []).filter(function (r) { return r && r.request_id === rid; })[0];
-      copyTextOut(rec && rec.summaries ? rec.summaries[idx] : '', 'summary copied');
-      return;
-    }
-    if (act === 'today-copy-followup') {
-      var frid = el && el.dataset ? el.dataset.id : null;
-      var frec = (S.conceptRequests || []).filter(function (r) { return r && r.request_id === frid; })[0];
-      copyTextOut(frec && frec.followup_draft ? frec.followup_draft : '', 'follow-up copied');
-      return;
+      var pp = rec ? prospectById(rec.prospect_id) : null;
+      var txt = act === 'today-copy-summary' ? (rec && rec.summaries ? rec.summaries[idx] : '')
+        : (rec && rec.followup_draft ? rec.followup_draft : '');
+      return copyConceptSummaryEvent(pp, rid, txt, idx, field,
+        act === 'today-copy-summary' ? 'summary copied' : 'follow-up copied');
     }
     if (act === 'today-mark-contacted') {
-      return markConceptStatus(el && el.dataset ? el.dataset.id : null, 'contacted');
+      return markConceptStatus(dset.id, 'contacted');
     }
     if (act === 'today-mark-completed') {
-      return markConceptStatus(el && el.dataset ? el.dataset.id : null, 'completed');
+      return markConceptStatus(dset.id, 'completed');
+    }
+    if (act === 'funnel-period') {
+      S.funnelPeriod = dset.period || 'all'; renderFunnel(); return;
+    }
+    if (act === 'funnel-stage') {
+      openFunnelStage(dset.camp, dset.stage); return;
+    }
+    if (act === 'clear-stage-filter') {
+      S.stageFilter = null; renderList(); return;
+    }
+    if (act === 'scroll-urgent') {
+      var us = document.querySelector ? document.querySelector('.urgent-sec') : null;
+      if (us && us.scrollIntoView) us.scrollIntoView();
+      return;
+    }
+    if (act === 'concept-mark-sent') {
+      return markConceptStatus(dset.id, 'contacted');
+    }
+    if (act === 'q-copy-followup') {
+      return copyFollowupFor(prospectById(dset.id), dset.seq, dset.step);
+    }
+    if (act === 'q-mark-followup-sent') {
+      return markFollowupSent(prospectById(dset.id), dset.seq, dset.step);
+    }
+    if (act === 'q-skip-followup') {
+      if (!confirm('Skip this follow-up? Nothing is sent or recorded as sent.')) return;
+      return skipFollowupFor(prospectById(dset.id), dset.seq, dset.step);
+    }
+    if (act === 'q-snooze' || act === 'snooze') {
+      var sp = dset.id ? prospectById(dset.id) : S.current;
+      if (!sp) return;
+      var defDate = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+      var sd = prompt('snooze until (YYYY-MM-DD)', defDate);
+      if (!sd) return;
+      return snoozeProspect(sp, sd + 'T10:00:00+05:30', dset.seq || null,
+        dset.step ? Number(dset.step) : null);
+    }
+    if (act === 'q-no-response' || act === 'mark-no-response') {
+      var np = dset.id ? prospectById(dset.id) : S.current;
+      if (!np) return;
+      if (!confirm('Mark ' + np.name + ' as no response? Follow-ups will stop.')) return;
+      return markNoResponseFor(np);
+    }
+    if (act === 'q-request-concepts') {
+      return requestConcepts(prospectById(dset.id));
+    }
+    if (act === 'q-note') {
+      var qp = prospectById(dset.id); if (!qp) return;
+      var qn = prompt('note'); if (!qn) return;
+      S.current = qp; return record('note', { notes: qn });
+    }
+    if (act === 'q-copy-initial') {
+      var cp = prospectById(dset.id); if (!cp) return;
+      S.current = cp;
+      var cdraft = (S.drafts || []).filter(function (d) {
+        return d && String(d.id) === String(dset.draft);
+      })[0];
+      return copyInitialDraft(cdraft);
+    }
+    if (act === 'q-mark-contacted') {
+      var mp = prospectById(dset.id); if (!mp) return;
+      S.current = mp;
+      var mchans = S.channels[mp.id] || [];
+      var mkind = (mchans.filter(function (c) { return c.kind === 'email'; })[0]) ? 'email'
+        : (mp.campaign === 'ulwe' ? 'phone' : 'instagram');
+      return record('contacted', { channel: mkind });
+    }
+    if (act === 'q-stage' || act === 'stage-quick') {
+      var stp = dset.id ? prospectById(dset.id) : S.current;
+      if (!stp) return;
+      var target = dset.target;
+      if (!target) return;
+      if (['won', 'lost'].indexOf(target) >= 0 &&
+          !confirm('Mark ' + stp.name + ' as ' + target + '? Pending follow-ups will stop.')) return;
+      return changeStageFor(stp, target, 'changed on phone');
+    }
+    if (act === 'apply-stage') {
+      if (!S.current) return;
+      var selEl = document.querySelector ? document.querySelector('#stage-select') : null;
+      var target2 = selEl ? selEl.value : '';
+      if (!target2) { toast('choose a stage first', true); return; }
+      if (['won', 'lost', 'no_response'].indexOf(target2) >= 0 &&
+          !confirm('Change stage to ' + target2.replace(/_/g, ' ') + '? Pending reminders will be cancelled.')) return;
+      return changeStageFor(S.current, target2, 'changed on phone');
+    }
+    if (act === 'custom-date') {
+      if (!S.current) return;
+      var dateEl = document.querySelector ? document.querySelector('#stage-date') : null;
+      var dv = dateEl && dateEl.value ? dateEl.value : prompt('next action date (YYYY-MM-DD)',
+        new Date(Date.now() + 86400000).toISOString().slice(0, 10));
+      if (!dv) return;
+      return snoozeProspect(S.current, dv + 'T10:00:00+05:30', null, null);
+    }
+    if (act === 'skip-upcoming') {
+      if (!S.current) return;
+      if (!confirm('Skip this upcoming follow-up?')) return;
+      return skipFollowupFor(S.current, dset.seq, dset.step);
+    }
+    if (act === 'log-feedback') {
+      if (!S.current) return;
+      var fn = prompt('feedback note');
+      if (!fn) return;
+      var fid = dset.id || ((conceptDisplayFor(S.current.id) || {}).record || {}).request_id || null;
+      return logFeedbackFor(S.current, fid, fn);
     }
     if (!S.current) return;
     var p = S.current;
     if (act === 'concept-request') return requestConcepts();
+    if (act === 'copy-followup') return copyFollowupFor(p, dset.seq, dset.step);
     if (act === 'contacted') {
       var chans = S.channels[p.id] || [];
       var kind = (chans.filter(function (c) { return c.kind === 'email'; })[0]) ? 'email'
@@ -2099,6 +3324,11 @@
                          applySnapshot: applySnapshot, renderProspect: renderProspect,
                          renderToday: renderToday, renderTodayConcepts: renderTodayConcepts,
                          renderOverview: renderOverview, openCampaignStatus: openCampaignStatus,
+                         renderFunnel: renderFunnel, renderDailyQueue: renderDailyQueue,
+                         copyFollowupFor: copyFollowupFor, markFollowupSent: markFollowupSent,
+                         snoozeProspect: snoozeProspect, markNoResponseFor: markNoResponseFor,
+                         changeStageFor: changeStageFor, logFeedbackFor: logFeedbackFor,
+                         copyInitialDraft: copyInitialDraft,
                          markConceptStatus: markConceptStatus, openProspectConcept: openProspectConcept,
                          loadLocal: loadLocal,
                          repairDuplicateSnapshot: repairDuplicateSnapshot,
@@ -2130,5 +3360,14 @@
                                       overviewCounts: overviewCounts,
                                       overviewUpdatedText: overviewUpdatedText,
                                       OVERVIEW_STATUSES: OVERVIEW_STATUSES,
-                                      OVERVIEW_CAMPAIGNS: OVERVIEW_CAMPAIGNS } };
+                                      OVERVIEW_CAMPAIGNS: OVERVIEW_CAMPAIGNS,
+                                      scheduleFor: scheduleFor,
+                                      buildFunnelData: buildFunnelData,
+                                      buildDailyQueueJS: buildDailyQueueJS,
+                                      outreachStageOf: outreachStageOf,
+                                      timelineForProspect: timelineForProspect,
+                                      deterministicDraft: deterministicDraft,
+                                      downstreamFollowupId: followupIdFor,
+                                      OUTREACH_EVENTS: OUTREACH_EVENTS,
+                                      FUNNEL_STAGES: FUNNEL_STAGES } };
 })();

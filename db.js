@@ -4,7 +4,7 @@
   'use strict';
 
   var DB_NAME = 'autopilot-mobile';
-  var DB_VERSION = 2;
+  var DB_VERSION = 3;
   var STORES = {
     prospects: { keyPath: 'id' },
     channels: { keyPath: 'key' },
@@ -14,6 +14,8 @@
     outbox: { keyPath: 'event_uuid' },
     conflicts: { keyPath: 'id' },
     concept_requests: { keyPath: 'request_id' },
+    outreach_events: { keyPath: 'event_uuid' },
+    followups: { keyPath: 'followup_id' },
     meta: { keyPath: 'key' }
   };
 
@@ -34,6 +36,8 @@
             if (name === 'activity') { s.createIndex('prospect_id', 'prospect_id'); }
             if (name === 'outbox') { s.createIndex('state', 'state'); }
             if (name === 'concept_requests') { s.createIndex('prospect_id', 'prospect_id'); }
+            if (name === 'outreach_events') { s.createIndex('prospect_id', 'prospect_id'); }
+            if (name === 'followups') { s.createIndex('prospect_id', 'prospect_id'); }
           }
         });
       };
@@ -109,7 +113,16 @@
     opt_out: ['notes'],
     interest: ['status', 'notes'],
     concept_request: ['requested_at', 'status', 'device_id'],
-    concept_status: ['request_id', 'status', 'occurred_at', 'notes']
+    concept_status: ['request_id', 'status', 'occurred_at', 'notes'],
+    initial_draft_copied: ['draft_id', 'channel', 'occurred_at', 'notes'],
+    concepts_copied: ['request_id', 'concept_index', 'field', 'channel', 'occurred_at', 'notes'],
+    concept_feedback: ['request_id', 'notes', 'outcome', 'channel', 'occurred_at'],
+    followup_draft_copied: ['sequence', 'step', 'draft_text', 'channel', 'occurred_at', 'notes'],
+    followup_sent: ['sequence', 'step', 'channel', 'occurred_at', 'notes'],
+    followup_skipped: ['sequence', 'step', 'notes', 'occurred_at'],
+    snooze: ['date', 'notes', 'sequence', 'step', 'channel'],
+    stage_change: ['status', 'notes', 'occurred_at', 'channel'],
+    no_response: ['notes', 'occurred_at']
   };
 
   function makeEvent(type, prospectId, payload, baseSeq) {
