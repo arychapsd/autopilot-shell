@@ -1352,6 +1352,67 @@
     return '';
   }
 
+  /* Outreach overview: the same six funnel rows and status mapping the PC dashboard uses
+     (app/static/app.js funnel() and render.build_state by_campaign: prospect.campaign +
+     prospect.status). A prospect has exactly one status, so it lands in exactly one bucket.
+     Drafts and pending approvals are not sent; only status='sent' is counted as sent. */
+  var OVERVIEW_STATUSES = ['new', 'approved', 'sent', 'replied', 'interested', 'won'];
+  var OVERVIEW_CAMPAIGNS = [{ key: 'apparel', label: 'Apparel' },
+                            { key: 'ulwe', label: 'Ulwe Calls' }];
+
+  function overviewCounts(prospects) {
+    var out = {};
+    OVERVIEW_CAMPAIGNS.forEach(function (c) {
+      var row = {};
+      OVERVIEW_STATUSES.forEach(function (s) { row[s] = 0; });
+      out[c.key] = row;
+    });
+    (prospects || []).forEach(function (p) {
+      if (!p || !p.campaign || !Object.prototype.hasOwnProperty.call(out, p.campaign)) return;
+      if (OVERVIEW_STATUSES.indexOf(p.status) < 0) return;
+      out[p.campaign][p.status] += 1;
+    });
+    return out;
+  }
+
+  function overviewUpdatedText() {
+    var boot = S.meta && S.meta.bootstrapped_at;
+    var pending = (S.outbox || []).filter(function (e) { return e.state !== 'done'; }).length;
+    var text = boot ? 'updated ' + fmt(boot) + ' · offline copy' : 'not synced yet · local data';
+    if (pending) text += ' · ' + pending + ' change' + (pending === 1 ? '' : 's') + ' pending sync';
+    return text;
+  }
+
+  function renderOverview() {
+    var root = document.getElementById('today-overview');
+    if (!root) return;
+    var counts = overviewCounts(S.prospects || []);
+    root.innerHTML = '<div class="ov-updated" id="overview-updated">' + esc(overviewUpdatedText()) +
+      '</div>' + OVERVIEW_CAMPAIGNS.map(function (c) {
+        var row = counts[c.key];
+        return '<div class="ov-card ov-' + c.key + '" data-ov-campaign="' + c.key + '">' +
+          '<div class="ov-title">' + esc(c.label) + '</div>' +
+          '<div class="ov-grid">' + OVERVIEW_STATUSES.map(function (st) {
+            return '<button type="button" class="ov-stat" data-ov-camp="' + c.key +
+              '" data-ov-status="' + st + '"><span class="ov-val">' + row[st] +
+              '</span><span class="ov-lbl">' + esc(st.charAt(0).toUpperCase() + st.slice(1)) +
+              '</span></button>';
+          }).join('') + '</div></div>';
+      }).join('');
+  }
+
+  function openCampaignStatus(campaign, status) {
+    if (!campaign || OVERVIEW_STATUSES.indexOf(status) < 0) return;
+    S.campaign = campaign;
+    S.q = '';
+    var qel = $('#q');
+    if (qel) qel.value = '';
+    fillStatusOptions(true);
+    var sel = $('#f-status');
+    if (sel) sel.value = status;
+    show('list');
+  }
+
   function renderStatus() {
     var pending = S.outbox.filter(function (e) { return e.state !== 'done'; }).length;
     $('#pending-chip').textContent = pending + ' pending';
@@ -1532,6 +1593,7 @@
   }
 
   function renderToday() {
+    renderOverview();
     renderTodayConcepts();
     var due = S.prospects.filter(function (p) { return p.next_action && isOverdue(p.next_action); })
       .sort(function (a, b) { return String(a.next_action).localeCompare(String(b.next_action)); })
@@ -1558,8 +1620,24 @@
     $('#count-ulwe').textContent = S.prospects.filter(function (p) { return p.campaign === 'ulwe'; }).length + ' prospects';
   }
 
+  function fillStatusOptions(force) {
+    var sel = $('#f-status');
+    if (!sel || (sel.dataset.filled && !force)) return;
+    var st = {};
+    S.prospects.forEach(function (p) { if (p.status) st[p.status] = 1; });
+    OVERVIEW_STATUSES.forEach(function (s) { st[s] = 1; });
+    var current = sel.value || '';
+    sel.innerHTML = '<option value="">all statuses</option>' +
+      Object.keys(st).map(function (s) {
+        return '<option value="' + esc(s) + '">' + esc(s) + '</option>';
+      }).join('');
+    if (current) sel.value = current;
+    sel.dataset.filled = '1';
+  }
+
   function renderList() {
     if (S.view !== 'list' || !S.campaign) return;
+    fillStatusOptions(false);
     var rows = S.prospects.filter(function (p) {
       return p.campaign === S.campaign && D.matches(p, S.q) &&
         (!$('#f-status').value || p.status === $('#f-status').value);
@@ -1572,13 +1650,6 @@
         '<span class="badge ' + statusOf(p) + '">' + esc(p.status) + '</span>' +
         (p._optimistic ? '<span class="badge" title="waiting for PC">waiting</span>' : '') + '</button>';
     }).join('') || '<p class="muted small">no matches</p>';
-    var sel = $('#f-status');
-    if (!sel.dataset.filled) {
-      var st = {}; S.prospects.forEach(function (p) { st[p.status] = 1; });
-      sel.innerHTML = '<option value="">all statuses</option>' +
-        Object.keys(st).map(function (s) { return '<option>' + esc(s) + '</option>'; }).join('');
-      sel.dataset.filled = '1';
-    }
   }
 
   function renderProspect() {
@@ -1853,6 +1924,9 @@
   document.addEventListener('click', function (e) {
     var t = e.target;
     if (t.dataset && t.dataset.view) { show(t.dataset.view); return; }
+    if (t.dataset && t.dataset.ovCamp) {
+      openCampaignStatus(t.dataset.ovCamp, t.dataset.ovStatus); return;
+    }
     if (t.dataset && t.dataset.camp) { S.campaign = t.dataset.camp; S.q = ''; show('list'); return; }
     if (t.id === 'back-to-campaigns') { show('campaigns'); return; }
     if (t.id === 'back-to-list') { show('list'); return; }
@@ -2024,6 +2098,7 @@
                          saveSecretOnPhone: saveSecretOnPhone, requestConcepts: requestConcepts,
                          applySnapshot: applySnapshot, renderProspect: renderProspect,
                          renderToday: renderToday, renderTodayConcepts: renderTodayConcepts,
+                         renderOverview: renderOverview, openCampaignStatus: openCampaignStatus,
                          markConceptStatus: markConceptStatus, openProspectConcept: openProspectConcept,
                          loadLocal: loadLocal,
                          repairDuplicateSnapshot: repairDuplicateSnapshot,
@@ -2051,5 +2126,9 @@
                                       decideConceptStatuses: decideConceptStatuses,
                                       conceptStatusRank: conceptStatusRank,
                                       todayConceptGroups: todayConceptGroups,
-                                      CONCEPT_TOAST: CONCEPT_TOAST } };
+                                      CONCEPT_TOAST: CONCEPT_TOAST,
+                                      overviewCounts: overviewCounts,
+                                      overviewUpdatedText: overviewUpdatedText,
+                                      OVERVIEW_STATUSES: OVERVIEW_STATUSES,
+                                      OVERVIEW_CAMPAIGNS: OVERVIEW_CAMPAIGNS } };
 })();
